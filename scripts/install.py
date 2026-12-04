@@ -16,6 +16,7 @@ MODS = PROJECT['herdr']['mods']
 
 def files():
     result = [Path('layouts/chat.json'), Path('layouts/chat.svg'),
+              Path('themes/chat-one-dark.json'), Path('themes/chat-one-light.json'),
               Path('themes/chat-catppuccin-mocha.json'), Path('themes/chat-catppuccin-latte.json')]
     for name in MODS:
         for path in sorted((ROOT / 'mods' / name).rglob('*')):

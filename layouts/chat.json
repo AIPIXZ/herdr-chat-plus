@@ -240,8 +240,8 @@
   ],
   "preview": "layouts/chat.svg",
   "theme": {
-    "light": "chat-catppuccin-latte",
-    "dark": "chat-catppuccin-mocha"
+    "light": "chat-one-light",
+    "dark": "chat-one-dark"
   },
-  "terminal_opacity": 0
+  "terminal_opacity": 1
 }

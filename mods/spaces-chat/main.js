@@ -79,10 +79,10 @@ export default class Spaces extends View {
     this.folded = new Set(JSON.parse(localStorage.getItem("machines.folded") ?? "[]"));
     if (!checking()) this.ensureSettingsRoutes(cx);
     this.refreshMachines(cx);
-    cx.timer.every(15000, cx => this.refreshMachines(cx));
+    cx.timer.every(15000, cx => { if (window().active || !this.machines.length) this.refreshMachines(cx); });
     // `git status` walks the whole tree, on another machine a process there:
     // only when its answer could have changed (see `due`).
-    cx.timer.every(250, (cx) => this.checkNew(cx));
+    cx.timer.every(1500, (cx) => this.checkNew(cx));
   }
 
   ensureSettingsRoutes(cx) {
@@ -99,10 +99,12 @@ export default class Spaces extends View {
   checkNew(cx) {
     const now = Date.now();
     const sp = spaces();
-    for (const s of sp) if (!this.shown.has(s.id)) this.born[s.id] ??= now;
+    let hasNew = false;
+    for (const s of sp) if (!this.shown.has(s.id)) { this.born[s.id] ??= now; hasNew = true; }
+    if (!window().active && !hasNew) return;
     const due = this.due(now, sp, panes());
     if (due.size) this.refreshGit(due, cx);
-    if (sp.some((s) => !this.shown.has(s.id)) || this.orderingDue(now)) cx.notify();
+    if (hasNew || this.orderingDue(now)) cx.notify();
   }
 
   // Places whose git could have changed: new ones (a new space, a cd), where a

@@ -1,0 +1,286 @@
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { runInNewContext } from "node:vm";
+import { test } from "node:test";
+import {
+  extractTasks,
+  summarizeSessionChanges,
+  formatTokens,
+  projectSummary,
+  parseQuotaFromScreen,
+  formatResetCountdown,
+  quotaSummary,
+} from "../mods/chat/progress.js";
+import { toolDetails } from "../mods/chat/activity.js";
+
+test("extractTasks supports Claude TodoWrite, Codex update_plan, Agy update_steps, and TaskCreate/TaskUpdate", () => {
+  const agyEntries = [
+    {
+      kind: "tools",
+      items: [
+        {
+          name: "default_api:update_steps",
+          input: {
+            steps: [
+              { title: "Design HUD", status: "done" },
+              { title: "Implement card", status: "in_progress" },
+              { title: "Verify screenshot", status: "pending" },
+            ],
+          },
+        },
+      ],
+    },
+  ];
+  const agy = extractTasks(agyEntries);
+  assert.equal(agy.done, 1);
+  assert.equal(agy.inProgress, 1);
+  assert.equal(agy.total, 3);
+  assert.equal(agy.pct, 33);
+  assert.deepEqual(
+    agy.items.map((x) => [x.text, x.status]),
+    [
+      ["Design HUD", "completed"],
+      ["Implement card", "in_progress"],
+      ["Verify screenshot", "pending"],
+    ],
+  );
+
+  // activity.js also classifies update_steps as Plan
+  const detail = toolDetails(agyEntries[0].items[0]);
+  assert.equal(detail.name, "Plan");
+  assert.equal(detail.summary, "1/3 done");
+  assert.equal(detail.todos.length, 3);
+
+  // Codex update_plan
+  const codex = extractTasks([
+    {
+      kind: "tools",
+      items: [
+        {
+          name: "update_plan",
+          input: JSON.stringify({
+            explanation: "Rolling out changes",
+            plan: [
+              { step: "Inspect", status: "completed" },
+              { step: "Deploy", status: "completed" },
+            ],
+          }),
+        },
+      ],
+    },
+  ]);
+  assert.equal(codex.done, 2);
+  assert.equal(codex.total, 2);
+  assert.equal(codex.pct, 100);
+  assert.equal(codex.explanation, "Rolling out changes");
+
+  // Incremental TaskCreate / TaskUpdate
+  const inc = extractTasks([
+    {
+      kind: "tools",
+      items: [
+        { name: "TaskCreate", input: { subject: "First task" } },
+        { name: "TaskCreate", input: { subject: "Second task" } },
+        { name: "TaskUpdate", input: { taskId: "1", status: "completed" } },
+        { name: "TaskUpdate", input: { taskId: "2", status: "in_progress", activeForm: "Working on second" } },
+      ],
+    },
+  ]);
+  assert.equal(inc.done, 1);
+  assert.equal(inc.inProgress, 1);
+  assert.equal(inc.items[1].activeForm, "Working on second");
+});
+
+test("summarizeSessionChanges deduplicates paths and totals lines", () => {
+  const changes = summarizeSessionChanges([
+    {
+      kind: "changes",
+      files: [
+        { path: "/repo/a.js", added: 10, removed: 2, diff: "+a" },
+        { path: "/repo/b.js", added: 5, removed: 0, diff: "+b" },
+      ],
+    },
+    {
+      kind: "changes",
+      files: [{ path: "/repo/a.js", added: 4, removed: 1, diff: "+a2" }],
+    },
+  ]);
+  assert.equal(changes.count, 2);
+  assert.equal(changes.added, 19);
+  assert.equal(changes.removed, 3);
+  assert.equal(changes.files.length, 2);
+});
+
+test("projectSummary formats workspace, branch, context usage, and status", () => {
+  const summary = projectSummary({
+    space: { name: "herdr-chat-plus", branch: "main" },
+    pane: { cwd: "/Users/steve/Project/herdr-chat-plus", branch: "feat/hud" },
+    term: { status: "working" },
+    machine: null,
+    agentLabel: "Antigravity",
+    modelLabel: "4 Neon High",
+    context: { used: 128000, window: 1000000 },
+    changes: { count: 2, added: 40, removed: 5, files: [] },
+    promptCount: 4,
+    homeDir: "/Users/steve",
+  });
+  assert.equal(summary.name, "herdr-chat-plus");
+  assert.equal(summary.displayCwd, "~/Project/herdr-chat-plus");
+  assert.equal(summary.branch, "feat/hud");
+  assert.equal(summary.machine, "Local");
+  assert.equal(summary.isRemote, false);
+  assert.deepEqual(summary.context, { used: 128000, window: 1000000, pct: 13 });
+  assert.equal(formatTokens(128000), "128k");
+  assert.equal(formatTokens(1000000), "1.0M");
+});
+
+test("Chat top-right HUD card renders project details, task steps, and toggles collapse", () => {
+  const source = readFileSync(new URL("../mods/chat/main.js", import.meta.url), "utf8")
+    .replace(/^import[\s\S]*?;\n/gm, "")
+    .replace("export default class Chat", "class Chat");
+
+  const elements = new Map();
+  function element() {
+    const state = { children: [] };
+    let proxy;
+    proxy = new Proxy(state, {
+      get: (_target, key) => (...args) => {
+        if (key === "id") { state.id = args[0]; elements.set(args[0], state); }
+        else if (key === "on_click") state.click = args[0];
+        else if (key === "pl") state.pl = args[0];
+        else if (key === "pr") state.pr = args[0];
+        else if (key === "when") { if (args[0]) args[1](proxy); }
+        else if (key === "child") state.children.push(args[0]);
+        else if (key === "children") state.children.push(...args[0]);
+        return proxy;
+      },
+    });
+    return proxy;
+  }
+
+  let sidebarIsOpen = false;
+  const runCalls = [];
+  const Chat = runInNewContext(source + "\nChat", {
+    View: class {},
+    appWindow: () => ({ platform: "macos" }),
+    div: element,
+    v_flex: element,
+    h_flex: element,
+    spaces: () => [{ name: "herdr-chat-plus", branch: "main", active: true, tabs: [{ id: "tab1" }] }],
+    home: () => "/Users/steve",
+    qualifyAddress: (id) => id,
+    machineOf: () => null,
+    modelName: (_m, id) => id,
+    layout: () => ({}),
+    sidebarVisible: () => sidebarIsOpen,
+    run: (cmd, args) => runCalls.push([cmd, args]),
+    withPending: (shown) => shown,
+    extractTasks,
+    summarizeSessionChanges,
+    formatTokens,
+    projectSummary,
+    parseQuotaFromScreen,
+    quotaSummary,
+  });
+
+  const view = Object.assign(Object.create(Chat.prototype), {
+    dialog: false,
+    off: 0,
+    contentH: 900,
+    viewH: 700,
+    width: 1100,
+    open: new Set(),
+    t: { context: { used: 50000, window: 200000 } },
+    pending: [],
+    cachedTasks: {
+      items: [
+        { text: "Step A", status: "completed", activeForm: "" },
+        { text: "Step B", status: "in_progress", activeForm: "" },
+      ],
+      done: 1,
+      inProgress: 1,
+      total: 2,
+      pct: 50,
+      explanation: "",
+    },
+    cachedSessionChanges: { count: 1, added: 12, removed: 3, files: [{ path: "/repo/a.js" }] },
+    settle() {},
+    shown: () => ({ start: 0, ents: [] }),
+    streamShown: () => null,
+    myPane: () => ({ tab: "tab1", cwd: "/Users/steve/Project/herdr-chat-plus", branch: "main" }),
+    terminal: () => ({ status: "working" }),
+    current: () => ({ kind: "agy", model: "Gemini 4 Neon", effort: null, cat: null }),
+  });
+
+  let openedFiles = null;
+  view.openChanges = (entry) => { openedFiles = entry.files; };
+  const cx = { notify() {} };
+
+  // Expanded by default on wide panes, reserving right padding so content never overlaps card
+  view.body({});
+  assert.ok(elements.has("hud-card"), "expanded HUD card should render");
+  assert.ok(elements.get("content").pr >= 280, "right padding should reserve room for expanded card");
+  assert.ok(elements.has("hud-step-0"));
+  assert.ok(elements.has("hud-step-1"));
+  assert.ok(elements.has("hud-changes"));
+
+  // Clicking changed files opens preview
+  elements.get("hud-changes").click({}, cx);
+  assert.deepEqual(openedFiles, [{ path: "/repo/a.js" }]);
+
+  // Opening Diff sidebar auto-collapses HUD into compact pill so chat stays wide and clean
+  sidebarIsOpen = true;
+  elements.clear();
+  view.body({});
+  assert.ok(elements.has("hud-pill"), "HUD should auto-collapse when Diff sidebar opens");
+  assert.ok(!elements.has("hud-card"));
+
+  // Manually expanding HUD while Diff is open reserves right padding and lets hud-changes hide Diff
+  elements.get("hud-pill").click({}, cx);
+  elements.clear();
+  view.body({});
+  assert.ok(elements.has("hud-card"));
+  assert.ok(elements.get("content").pr >= 280);
+  elements.get("hud-changes").click({}, cx);
+  assert.deepEqual(JSON.parse(JSON.stringify(runCalls.at(-1))), ["layout.hide", { id: "panel" }]);
+
+  // Closing Diff sidebar restores expanded HUD automatically
+  sidebarIsOpen = false;
+  elements.clear();
+  view.body({});
+  assert.ok(elements.has("hud-card"));
+  assert.ok(elements.has("hud-quota"));
+  assert.ok(elements.has("hud-quota-5h"));
+  assert.ok(elements.has("hud-quota-7d"));
+  assert.ok(elements.has("hud-quota-refresh"));
+});
+
+test("parseQuotaFromScreen, formatResetCountdown, and quotaSummary handle Agy/Codex/Claude 5h and 7d quotas", () => {
+  const now = 1_700_000_000_000;
+  const agyLine = "\x1b[36m模型: 4 Neon High | 项目: steve | 配额: 5h 96.2% 剩余, 3h 6m | 上下文: 28.9%\x1b[0m";
+  const parsedAgy = parseQuotaFromScreen(agyLine, now);
+  assert.equal(parsedAgy.fiveHour.pct, 4);
+  assert.equal(parsedAgy.fiveHour.resetsAt, now + (3 * 60 + 6) * 60000);
+  assert.equal(parsedAgy.sevenDay, null);
+
+  const both = parseQuotaFromScreen("Quota: 5h 72% left, 1h 20m | 7d 25% used, 4d 5h", now);
+  assert.equal(both.fiveHour.pct, 28);
+  assert.equal(both.sevenDay.pct, 25);
+  assert.equal(formatResetCountdown(both.fiveHour.resetsAt, now), "1h 20m");
+  assert.equal(formatResetCountdown(both.sevenDay.resetsAt, now), "4d 5h");
+
+  const summary = quotaSummary({
+    limits: {
+      fiveHour: { pct: 88, resetsAt: now + 45 * 60000 },
+      sevenDay: { pct: 75, resetsAt: now + 26 * 3600000 },
+    },
+    fetchedAt: now,
+    source: "api",
+  }, now);
+  assert.equal(summary.fiveHour.remainingPct, 12);
+  assert.equal(summary.fiveHour.tone, "crit");
+  assert.equal(summary.fiveHour.resetText, "45m");
+  assert.equal(summary.sevenDay.remainingPct, 25);
+  assert.equal(summary.sevenDay.tone, "warn");
+  assert.equal(summary.sevenDay.resetText, "1d 2h");
+});

@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { runInNewContext } from "node:vm";
 import { test } from "node:test";
+import * as fsPromises from "node:fs/promises";
 import { readFileSync } from "node:fs";
 
 const source = readFileSync(new URL("../mods/chat/source.js", import.meta.url), "utf8");
@@ -86,6 +87,43 @@ test("Tail paginates large reads across chunks and preserves skipFirst across un
     const afterFinish = await tail2.read();
     assert.equal(afterFinish.length, 1);
     assert.equal(JSON.parse(afterFinish[0]).i, 2);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("Tail uses native local fs without spawning python3 when fs/promises is available", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "chat-tail-local-"));
+  const file = join(dir, "session.jsonl");
+  try {
+    let execCalls = 0;
+    const code = source.replace(/^import .*;\n/gm, "").replace(/export /g, "");
+    const Tail = runInNewContext(`${code}\nTail`, {
+      exec: async () => { execCalls++; throw new Error("should not spawn python3 for local reads"); },
+      fs: fsPromises,
+      Buffer,
+    });
+    const line1 = JSON.stringify({ id: 1, text: "中文🚀测试" }) + "\n";
+    const line2 = JSON.stringify({ id: 2, text: "第二条" }) + "\n";
+    const b1 = Buffer.from(line1, "utf8");
+    const b2 = Buffer.from(line2, "utf8");
+    writeFileSync(file, Buffer.concat([b1, b2]));
+
+    const tail = new Tail(file, null, b2.length + 5);
+    const first = await tail.read();
+    assert.equal(execCalls, 0);
+    assert.equal(tail.truncated, true);
+    assert.deepEqual(Array.from(first, (l) => JSON.parse(l).id), [2]);
+
+    // No-op read when file size unchanged must return [] with 0 exec calls
+    assert.deepEqual(Array.from(await tail.read()), []);
+    assert.equal(execCalls, 0);
+
+    // Append new line -> reads incrementally with 0 exec calls
+    appendFileSync(file, JSON.stringify({ id: 3, text: "增量读取" }) + "\n");
+    const next = await tail.read();
+    assert.equal(execCalls, 0);
+    assert.deepEqual(Array.from(next, (l) => JSON.parse(l).id), [3]);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

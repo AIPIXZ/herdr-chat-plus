@@ -1,5 +1,7 @@
 // Finds the session log an agent terminal is writing, and reads it as it grows.
 import { exec } from "herdr";
+import * as fs from "fs/promises";
+import { Buffer } from "buffer";
 
 // Start this far from the end of a long log; earlier history is skipped.
 const TAIL_BYTES = 4 * 1024 * 1024;
@@ -116,7 +118,47 @@ export class Tail {
     this.truncated = false;
   }
 
+  async readLocal() {
+    if (this.on || typeof fs === "undefined" || typeof fs?.stat !== "function" || typeof fs?.readFile !== "function") return null;
+    const st = await fs.stat(this.file).catch(() => null);
+    if (!st || !Number.isFinite(st.size)) return null;
+    const size = st.size;
+    if (this.offset !== null && size === this.offset) return [];
+    // For huge logs (>16 MiB) let TAIL_PY seek directly without loading the whole file.
+    if (size > 16 * 1024 * 1024) return null;
+    const raw = await fs.readFile(this.file).catch(() => null);
+    if (!raw || typeof raw === "string") return null;
+    const buf = Buffer.isBuffer(raw) ? raw : Buffer.from(raw);
+    const total = buf.length;
+    const first = this.offset === null;
+    let off = first ? Math.max(0, total - this.bytes) : (this.offset > total ? 0 : this.offset);
+    let skip = first ? off > 0 : this.skipFirst;
+    const trunc = first && off > 0;
+    const slice = buf.subarray(off, total);
+    const cut = slice.lastIndexOf(0x0a);
+    if (cut < 0) {
+      this.offset = off;
+      if (first) this.truncated = trunc;
+      this.skipFirst = skip;
+      return [];
+    }
+    let chunk = slice.subarray(0, cut + 1);
+    off += cut + 1;
+    if (skip) {
+      const nl = chunk.indexOf(0x0a);
+      chunk = nl >= 0 ? chunk.subarray(nl + 1) : Buffer.alloc(0);
+      skip = false;
+    }
+    this.offset = off;
+    if (first) this.truncated = trunc;
+    this.skipFirst = skip;
+    const text = chunk.toString("utf8");
+    return text ? text.split("\n").filter(Boolean) : [];
+  }
+
   async read() {
+    const localLines = await this.readLocal();
+    if (localLines !== null) return localLines;
     const out = [];
     let targetSize = null;
     for (let guard = 0; guard < 64; guard++) {

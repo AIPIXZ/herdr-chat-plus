@@ -207,6 +207,12 @@ export default class Tabs extends View {
           else { run("layout.select", { stack: "panel-body", child: id }); run("layout.show", { id: "panel" }); }
         }).child(svg(icon).size(14)).child(label);
     };
+    const previewOpen = Boolean(panel && !panel.hidden && body?.active === "chat-preview");
+    const previewCloseButton = h_flex().id("panel-preview-hide").h(26).px(9).gap(5).flex_none().items_center().rounded(6)
+      .text_size(12).font_medium().bg(t.selected).text_color(t.accent).border_1().border_color(t.border)
+      .hover(s => s.bg(t.hover).text_color(t.foreground)).on_mouse_down("left", stop)
+      .on_click(() => run("layout.hide", { id: "panel" }))
+      .child("Hide Diff ×");
     const tab = shown.find((c) => c.active);
     const { chat, agent, back } = this.chatIn(tab, space);
     const backButton = h_flex().id("panel-back-chat").h(26).px(8).gap(5).flex_none().items_center().rounded(6)
@@ -234,6 +240,7 @@ export default class Tabs extends View {
         .child(h_flex().id("tab-scroll").flex_1().min_w(0).h_full().items_center().gap(3).overflow_x_scrollbar().children(shown.map(item)))
         .child(button("tab-new", "+", () => openOverlay({ mod: "new-menu", kind: "popup", width: 250, height: 512 })))
         .when(Boolean(back && !chat), el => el.child(backButton))
+        .when(previewOpen, el => el.child(previewCloseButton))
         .when(enabled.includes("files"), el => el.child(panelButton("files", "Files", "mods/files/file.svg")))
         .when(enabled.includes("changes"), el => el.child(panelButton("changes", "Changes", "mods/changes/changes.svg")))
         .when(w?.buttons, el => el.child(button("minimize", w.platform === "windows" ? svg("mods/chat-tabs/win-min.svg").size(16) : "−", () => run("window.minimize")))

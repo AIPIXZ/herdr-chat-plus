@@ -128,6 +128,18 @@ export function toolDetails(item) {
         for (const t of action.input.plan) {
           if (t?.step) todos.push({ text: String(t.step), activeForm: "", status: t.status ?? "pending" });
         }
+      } else if (/(?:^|:)update_steps$/.test(action.name ?? "") && Array.isArray(action.input?.steps)) {
+        for (const s of action.input.steps) {
+          const title = s?.title ?? s?.step ?? s?.content;
+          if (!title) continue;
+          const rawStatus = String(s.status ?? "pending").toLowerCase();
+          const status = rawStatus === "done" || rawStatus === "completed" ? "completed"
+            : rawStatus === "in_progress" ? "in_progress"
+            : rawStatus === "failed" ? "failed"
+            : rawStatus === "skipped" ? "skipped"
+            : "pending";
+          todos.push({ text: String(title), activeForm: "", status });
+        }
       }
     }
     const name=todos.length?'Plan':changes.length?'Edit':commands.length?'Bash':wait?'Wait':wrapper?'Tool script':item.name;

@@ -109,9 +109,11 @@ export default class Preview extends View {
     el=>el.child(div().absolute().left(0).right(0).top(position.headerTop).child(header(files[position.index],position.index,true))));
   if(position.total>this.diffViewport){const height=Math.max(24,this.diffViewport*this.diffViewport/position.total);viewport.child(div().absolute().right(2).top(position.offset/(position.total-this.diffViewport)*(this.diffViewport-height)).w(4).h(height).rounded(2).bg(t.input));}
   return v_flex().size_full().min_w(0).min_h(0).rounded(10).overflow_hidden().bg(t.background).border_1().border_color(t.border)
-   .child(h_flex().h(34).flex_none().px(10).items_center().border_b(1).border_color(t.border)
-    .child(div().flex_1().text_size(11.5).text_color(t.muted).child(`Changes · ${files.length} ${files.length===1?'file':'files'}`))
-    .child(button("collection-close","×",()=>run("layout.hide",{id:"panel"}))))
+   .child(h_flex().h(38).flex_none().px(10).gap(8).items_center().border_b(1).border_color(t.border)
+    .child(div().flex_1().text_size(12).font_medium().text_color(t.muted).child(`Changes · ${files.length} ${files.length===1?'file':'files'}`))
+    .child(div().id("collection-close").px(9).py(4).rounded(6).cursor_pointer().text_size(11.5).font_medium()
+     .bg(t.surface).border_1().border_color(t.border).text_color(t.foreground)
+     .hover(s=>s.bg(t.hover)).on_click(()=>run("layout.hide",{id:"panel"})).child("Hide ×")))
    .child(viewport);
  }
  imagePreview(t) {
@@ -160,7 +162,9 @@ export default class Preview extends View {
    .child(h_flex().h(44).flex_none().px(12).gap(6).items_center().border_b(1).border_color(t.border)
     .child(div().flex_1().min_w(0).truncate().text_size(13).font_semibold().child(request?.file.split(/[\\/]/).at(-1)??"File preview"))
     .when(Boolean(request),el=>el.child(button("preview-refresh","Refresh",()=>this.update(key,{revision:Date.now()}))))
-    .child(button("preview-close","×",()=>run("layout.hide",{id:"panel"}))))
+    .child(div().id("preview-close").px(9).py(4).rounded(6).cursor_pointer().text_size(11.5).font_medium()
+     .bg(t.surface).border_1().border_color(t.border).text_color(t.foreground)
+     .hover(s=>s.bg(t.hover)).on_click(()=>run("layout.hide",{id:"panel"})).child("Hide ×")))
    .when(Boolean(request),el=>el
     .child(div().px(12).py(6).text_size(11).text_color(t.dim).truncate().tooltip(request.file)
      .child(`${request.on?request.on+': ':''}${request.file}${request.line?':'+request.line:''}`))

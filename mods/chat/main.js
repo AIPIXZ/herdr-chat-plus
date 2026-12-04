@@ -42,6 +42,8 @@ import { ChatAttention } from "./attention.js";
 import { IdentifyFeedback, identifyKey } from "./identify.js";
 import { Outbox, outboxScope } from "./outbox.js";
 import { herdr, chatTab, away, hide, show, switchView } from "./backstage.js";
+import { promptItems, promptOffsets, jumpOffset, activePromptKey, rowMargin, rowKeyOf, allMeasuredUpTo, clampInnerScroll, isRowInViewport } from "./outline.js";
+import { extractTasks, summarizeSessionChanges, formatTokens, projectSummary, parseQuotaFromScreen, quotaSummary } from "./progress.js";
 
 const ASK_FIRST = "Answer the question above first.";
 
@@ -50,6 +52,39 @@ const PAGE = 60;
 const SPINNER = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 const IMAGE_EXT = /\.(png|jpe?g|gif|webp|bmp|tiff?|heic)$/i;
 const AGENTS = { claude: "Claude Code", codex: "Codex", agy: "Antigravity" };
+const REPLY_PARTS_CACHE = new WeakMap();
+const DIFF_GROUPS_CACHE = new WeakMap();
+const CHANGE_OVERVIEW_CACHE = new WeakMap();
+const MD_TABLE_CACHE = new Map();
+const MD_TABLE_CACHE_MAX = 200;
+
+function cachedMdTables(text) {
+  let cached = MD_TABLE_CACHE.get(text);
+  if (cached) return cached;
+  cached = splitMarkdownTables(text);
+  if (MD_TABLE_CACHE.size >= MD_TABLE_CACHE_MAX) MD_TABLE_CACHE.clear();
+  MD_TABLE_CACHE.set(text, cached);
+  return cached;
+}
+
+function cachedDiffGroups(file) {
+  const diffText = file?.diff ?? "";
+  const prev = file && typeof file === "object" ? DIFF_GROUPS_CACHE.get(file) : null;
+  if (prev && prev.len === diffText.length && prev.diff === diffText) return prev;
+  const lines = diffLines(file);
+  const groups = diffGroups(lines);
+  const entry = { len: diffText.length, diff: diffText, lines, groups };
+  if (file && typeof file === "object") DIFF_GROUPS_CACHE.set(file, entry);
+  return entry;
+}
+
+function cachedChangeOverview(files) {
+  const prev = Array.isArray(files) ? CHANGE_OVERVIEW_CACHE.get(files) : null;
+  if (prev && prev.len === files.length) return prev.value;
+  const value = changeOverview(files);
+  if (Array.isArray(files)) CHANGE_OVERVIEW_CACHE.set(files, { len: files.length, value });
+  return value;
+}
 
 const sleep = (cx, ms) => new Promise((r) => cx.timer.after(ms, () => r()));
 const hash = (s) => createHash("sha1").update(s).digest("hex").slice(0, 16);
@@ -308,6 +343,7 @@ export default class Chat extends View {
     this.viewH = 0;
     this.contentH = 0;
     this.width = 600;
+    this.resetOutline();
     this.ticks = 0;
     this.screenSeq = 0;
     this.catalogs = {};
@@ -334,7 +370,15 @@ export default class Chat extends View {
       this.emojifyInput();
       this.updateEmoji(cx);
       this.updateMention(cx);
-      cx.notify();
+      const val = this.input.value();
+      const hasSlash = val.startsWith("/");
+      const hasEmoji = Boolean(this.emojiQ);
+      const hasMention = Boolean(this.mentionQ);
+      const hasTokens = Boolean(this.input.content?.().tokens?.length);
+      const sig = `${Boolean(val.trim())}|${hasSlash}|${hasEmoji}|${hasMention}|${this.menuSub ?? ""}|${hasTokens}`;
+      const changed = sig !== this.inputRenderSig;
+      this.inputRenderSig = sig;
+      if (changed || hasSlash || hasEmoji || hasMention || this.dialog) cx.notify();
     });
     if (!this.presentation || this.chatVisible()) this.input.focus();
     this.promptInput = InputState.new({ placeholder: "Type a custom reply and press Enter…" });
@@ -515,7 +559,7 @@ export default class Chat extends View {
     const folder = term?.foreground?.cwd ?? term?.cwd ?? null;
     const target = term?.address ?? this.term;
     const on = machineOf(target);
-    const key = ["codex", "claude"].includes(kind) ? `${kind}|${on ?? ""}` : null;
+    const key = ["codex", "claude", "agy"].includes(kind) ? `${kind}|${on ?? ""}` : null;
     const context = key ? JSON.stringify([key,target]) : null;
     if (context !== this.limitsContext) {
       this.limitsContext = context;
@@ -541,6 +585,7 @@ export default class Chat extends View {
     this.limitsLoading = true;
     this.limitsAt = now;
     if (doneEpoch > 0) this.limitsEpoch = doneEpoch;
+    if (force) cx.notify();
     const generation = this.limitsGeneration;
     cx.spawn(async (cx) => {
       try {
@@ -548,6 +593,13 @@ export default class Chat extends View {
         if (kind === "codex") {
           const [limits] = await codexCalls(folder, [["account/rateLimits/read", null]], on).catch(() => [null]);
           raw = limits?.rateLimits ?? null;
+        } else if (kind === "agy") {
+          const res = target && typeof hc === "function"
+            ? await hc(["read", target, "--lines", "4"]).catch(() => null)
+            : null;
+          raw = res?.stdout && typeof parseQuotaFromScreen === "function"
+            ? parseQuotaFromScreen(res.stdout, Date.now())
+            : null;
         } else {
           const [usage] = await control(folder, null, [{ subtype: "get_usage" }], { on, timeout: 25 }).catch(() => [null]);
           raw = usage?.rate_limits ?? null;
@@ -561,6 +613,7 @@ export default class Chat extends View {
       } finally {
         if (generation === this.limitsGeneration) {
           this.limitsLoading = false;
+          if (force) cx.notify();
           if (this.limitsForceQueued) {
             this.limitsForceQueued = false;
             if (this.term === target && this.limitsKey === key) this.loadUsageLimits(this.terminal(), kind, cx, true);
@@ -655,7 +708,7 @@ export default class Chat extends View {
           const fresh = text && !this.logged(text);
           const run = now?.kind === "run" ? now : fresh ? null : this.running;
           if (text !== this.stream || JSON.stringify(run) !== JSON.stringify(this.running)) { this.stream = text; this.running = run; cx.notify(); }
-          await sleep(cx, 350);
+          await sleep(cx, 500);
         }
         if (this.streamLoop === loop) {
           await this.flushTail(cx);
@@ -746,7 +799,7 @@ export default class Chat extends View {
           this.running = nextRun;
           cx.notify();
         }
-        await sleep(cx, 350);
+        await sleep(cx, 500);
       }
       if (this.streamLoop === loop) {
         loop.exiting = true;
@@ -835,7 +888,14 @@ export default class Chat extends View {
   // a Copy button and a Play button: shell code runs in a console beside the
   // chat when one is open; otherwise Play puts the code in the message box.
   reply(e, t) {
-    const parts = splitCode(e.text ?? "").flatMap(part => part.md != null ? splitMarkdownTables(part.md) : [part]);
+    const text = e.text ?? "";
+    let cached = REPLY_PARTS_CACHE.get(e);
+    if (!cached || cached.text !== text) {
+      const parts = splitCode(text).flatMap(part => part.md != null ? cachedMdTables(part.md) : [part]);
+      cached = { text, parts };
+      REPLY_PARTS_CACHE.set(e, cached);
+    }
+    const { parts } = cached;
     if (parts.length === 1 && parts[0].md != null) return div().w_full().child(this.markdown(e.key, e.text));
     return v_flex().w_full().gap(8).children(parts.map((p, n) => {
       if (p.md != null) return div().w_full().child(this.markdown(`${e.key}-${n}`, p.md));
@@ -1285,42 +1345,61 @@ export default class Chat extends View {
 
   // Claude Code and Antigravity show their permission mode in their footer;
   // Codex's is what the log last said.
-  readMode(cx) {
+  readMode(cx, force = false) {
     const kind = this.current().kind;
     if (kind !== "claude" && kind !== "agy") return;
     const target = this.term;
+    if (!target) return;
+    const now = Date.now();
+    const minInterval = this.terminal()?.status === "working" ? 3000 : 12000;
+    if (!force && (this.readModePending || now - (this.readModeAt ?? 0) < minInterval)) return;
+    this.readModePending = true;
+    this.readModeAt = now;
     cx.spawn(async (cx) => {
-      const r = await hc(["read", target, "--lines", kind === "agy" ? "24" : "4"]).catch(() => null);
-      if (!r || this.term !== target) return;
-      if (kind === "agy") {
-        const footer = agyFooterStatus(r.stdout);
-        const id = footer?.mode ?? "auto";
-        let changed = this.mode?.id !== id;
-        this.mode = { id, logged: this.t?.mode };
-        if (footer?.model) {
-          const prev = this.liveAgyStatus;
-          if (prev?.model !== footer.model || prev?.effort !== footer.effort) {
-            this.liveAgyStatus = footer;
-            if (this.chosen && (this.chosen.model !== footer.model || this.chosen.effort !== footer.effort)) {
-              if (!this.switching) this.chosen = null;
+      try {
+        const r = await hc(["read", target, "--lines", kind === "agy" ? "24" : "4"]).catch(() => null);
+        if (!r || this.term !== target) return;
+        if (kind === "agy") {
+          const footer = agyFooterStatus(r.stdout);
+          const id = footer?.mode ?? "auto";
+          let changed = this.mode?.id !== id;
+          this.mode = { id, logged: this.t?.mode };
+          if (footer?.model) {
+            const prev = this.liveAgyStatus;
+            if (prev?.model !== footer.model || prev?.effort !== footer.effort) {
+              this.liveAgyStatus = footer;
+              if (this.chosen && (this.chosen.model !== footer.model || this.chosen.effort !== footer.effort)) {
+                if (!this.switching) this.chosen = null;
+              }
+              changed = true;
             }
-            changed = true;
+          }
+          if (typeof parseQuotaFromScreen === "function" && typeof this.saveUsageSnapshot === "function") {
+            const parsedQuota = parseQuotaFromScreen(r.stdout, Date.now());
+            if (parsedQuota && this.saveUsageSnapshot(usageSnapshot(parsedQuota, Date.now(), "api"), `agy|${machineOf(target) ?? ""}`)) {
+              changed = true;
+            }
+          }
+          if (!this.tuiQueueBusy) {
+            const nextQueued = liveSnapshot(r.stdout, "agy")?.queued ?? [];
+            if (JSON.stringify(nextQueued) !== JSON.stringify(this.tuiQueued ?? [])) {
+              if (nextQueued.length > (this.tuiQueued?.length ?? 0) && this.outboxExpanded == null) {
+                this.outboxExpanded = true;
+              }
+              this.tuiQueued = nextQueued;
+              changed = true;
+            }
+          }
+          if (changed) cx.notify();
+        } else {
+          const id = modeOf(r.stdout);
+          if (this.mode?.id !== id) {
+            this.mode = { id, logged: this.t?.mode };
+            cx.notify();
           }
         }
-        if (!this.tuiQueueBusy) {
-          const nextQueued = liveSnapshot(r.stdout, "agy")?.queued ?? [];
-          if (JSON.stringify(nextQueued) !== JSON.stringify(this.tuiQueued ?? [])) {
-            if (nextQueued.length > (this.tuiQueued?.length ?? 0) && this.outboxExpanded == null) {
-              this.outboxExpanded = true;
-            }
-            this.tuiQueued = nextQueued;
-            changed = true;
-          }
-        }
-        if (changed) cx.notify();
-      } else {
-        this.mode = { id: modeOf(r.stdout), logged: this.t?.mode };
-        cx.notify();
+      } finally {
+        this.readModePending = false;
       }
     });
   }
@@ -1353,7 +1432,7 @@ export default class Chat extends View {
         await sleep(cx, 350);
       }
       // Not every mode is in the cycle (bypass needs a flag at launch): say where it ended up.
-      this.readMode(cx);
+      this.readMode(cx, true);
     });
   }
 
@@ -1791,6 +1870,7 @@ export default class Chat extends View {
     this.tuiQueued = [];
     this.tuiQueueBusy = false;
     this.side = { open: false, items: [], off: 0, viewH: 0, contentH: 0 };
+    this.resetOutline();
     this.gen++;
     this.check(cx);
     cx.notify();
@@ -1854,7 +1934,10 @@ export default class Chat extends View {
       this.tuiQueued = [];
       this.tuiQueueBusy = false;
       this.codexHandoff?.reset();
-      if (prevAddress !== undefined) this.side = { open: false, items: [], off: 0, viewH: 0, contentH: 0 };
+      if (prevAddress !== undefined) {
+        this.side = { open: false, items: [], off: 0, viewH: 0, contentH: 0 };
+        this.resetOutline();
+      }
     }
     const kind = agentKind(term);
     if (kind === "codex" || kind === "claude") {
@@ -2638,6 +2721,8 @@ export default class Chat extends View {
       this.displayCount = entries.length;
       this.displayRevision = this.t?.revision;
       this.displayEntries = withChanges(compactSettings(entries));
+      this.cachedTasks = typeof extractTasks === "function" ? extractTasks(entries) : null;
+      this.cachedSessionChanges = typeof summarizeSessionChanges === "function" ? summarizeSessionChanges(this.displayEntries) : null;
     }
     let ents = this.displayEntries;
     // Searching: only what matches, the newest 200.
@@ -2794,6 +2879,7 @@ export default class Chat extends View {
     if (options.valid && !options.valid()) throw new Error("The conversation changed; message remains queued.");
     if (/^\/(?:resume|fork|new|clear|reset)(?:\s|$)/.test(text)) {
       this.side = { open: false, items: [], off: 0, viewH: 0, contentH: 0 };
+      this.resetOutline();
       if (agentKind(this.terminal()) === "codex") {
         const key = bindingKey(this.owner, this.terminalId);
         const records = { ...(shared("chat.bindings") ?? {}) };
@@ -3068,7 +3154,7 @@ export default class Chat extends View {
     const raw = (key, value) => TextView.markdown(key, value).selectable(true)
       .on_link_click((url, cx) => this.openFilePreview(url, cx));
     if (!text.includes("|")) return raw(id, text);
-    const parts = splitMarkdownTables(text);
+    const parts = cachedMdTables(text);
     if (!parts.some(part => part.table)) return raw(id, text);
     const t = theme();
     return v_flex().w_full().gap(8).children(parts.map((part, index) => part.table
@@ -3099,11 +3185,10 @@ export default class Chat extends View {
     if (e.kind === "user") {
       // Let actual text layout size the bubble, capped by the panel width.
       const side = Math.max(18, Math.round((this.width - 900) / 2) + 16);
-      const max = Math.max(120, Math.floor((this.width - 2 * side) * 0.70));
-      // On hover, Copy and Edit (back into the message box to change and send
-      // again) under the bubble, in a row that's always there.
-      const on = this.hovered === e.key && Boolean(e.text);
-      return v_flex().id(`row-${e.key}`).w_full().items_end().gap(4).on_hover(this.hover(e.key))
+      const innerW = this.contentInnerW ?? Math.max(200, this.width - 2 * side);
+      const max = Math.max(120, Math.floor(innerW * 0.70));
+      // Subtle always-present Copy/Edit row with pure GPUI hover styling (zero JS redraw on mouseover).
+      return v_flex().id(`row-${e.key}`).w_full().items_end().gap(4)
         .when(Boolean(e.from), (el) => el.child(div().text_size(11).text_color(t.dim).child(`hc · ${e.from}`)))
         .when(e.images.length > 0, el => el.child(h_flex().max_w(max).flex_wrap().justify_end().gap(6)
           .children(e.images.map(i => this.img(i.ref, t, Math.min(160, max), 112)))))
@@ -3114,15 +3199,15 @@ export default class Chat extends View {
               .child(div().truncate().text_size(12).child(file.name))
               .when(Number.isFinite(file.bytes), el => el.child(div().text_size(10.5).text_color(t.dim)
                 .child(file.bytes < 1024 ? `${file.bytes} B` : `${Math.round(file.bytes / 1024)} KB`))))))))
-        .when(Boolean(e.text), el => el.child(v_flex().w_auto().max_w(max).min_w(0).flex_none().px(14).py(10).rounded(14).bg(settings().dark ? "#4e3087" : "#ede5fa").text_size(14).line_height("22px")
+        .when(Boolean(e.text), el => el.child(v_flex().w_auto().max_w(max).min_w(0).flex_none().px(14).py(10).rounded(14).bg(settings().dark ? "#2f3b4c" : "#e6effa").text_size(14).line_height("22px")
           .child(this.markdown(e.key, emojify(e.text)))))
-        .child(h_flex().h(24).gap(4).when(on, (el) => el
-          .child(this.tinyButton(`copyu-${e.key}`, this.copied === `u-${e.key}` ? "check" : "copy", "Copy", (_e, cx) => this.copyOut(e.text, `u-${e.key}`, cx), t))
-          .child(this.tinyButton(`edit-${e.key}`, "edit", "Edit and send again", (_e, cx) => { this.input.set_value(""); this.input.replace(e.text); this.input.focus(); cx.notify(); }, t))));
+        .child(h_flex().h(24).gap(4).when(Boolean(e.text), (el) => el
+          .child(this.tinyButton(`copyu-${e.key}`, this.copied === `u-${e.key}` ? "check" : "copy", "Copy", (_e, cx) => this.copyOut(e.text, `u-${e.key}`, cx), t).opacity(this.copied === `u-${e.key}` ? 1 : 0.32).hover((s) => s.opacity(1).bg(t.hover).text_color(t.foreground)))
+          .child(this.tinyButton(`edit-${e.key}`, "edit", "Edit and send again", (_e, cx) => { this.input.set_value(""); this.input.replace(e.text); this.input.focus(); cx.notify(); }, t).opacity(0.32).hover((s) => s.opacity(1).bg(t.hover).text_color(t.foreground)))));
     }
     if (e.kind === "assistant") {
-      // On hover, Copy for the whole reply, in a row under it that's always there.
-      return v_flex().id(`row-${e.key}`).w_full().relative().gap(6).text_size(14.5).line_height("24px").on_hover(this.hover(e.key))
+      // Subtle always-present Copy button with pure GPUI hover styling (zero JS redraw on mouseover).
+      return v_flex().id(`row-${e.key}`).w_full().relative().gap(6).text_size(14.5).line_height("24px")
         .child(this.reply(e, t))
         .when(nextKind !== "tools" && nextKind !== "changes", row => row.child(this.replyCopy(e, t)));
     }
@@ -3153,8 +3238,10 @@ export default class Chat extends View {
   }
 
   replyCopy(e, t) {
-    return h_flex().h(18).gap(4).when(this.hovered === e.key && e.key !== "streaming", (el) => el
-      .child(this.tinyButton(`copya-${e.key}`, this.copied === `a-${e.key}` ? "check" : "copy", "Copy reply", (_e, cx) => this.copyOut(e.text, `a-${e.key}`, cx), t).size(18)));
+    const isCopied = this.copied === `a-${e.key}`;
+    return h_flex().h(18).gap(4).when(e.key !== "streaming" && Boolean(e.text), (el) => el
+      .child(this.tinyButton(`copya-${e.key}`, isCopied ? "check" : "copy", "Copy reply", (_e, cx) => this.copyOut(e.text, `a-${e.key}`, cx), t)
+        .size(18).opacity(isCopied ? 1 : 0.32).hover((s) => s.opacity(1).bg(t.hover).text_color(t.foreground))));
   }
 
   thinkingView(e, t, last) {
@@ -3352,27 +3439,52 @@ export default class Chat extends View {
     const side = Math.max(18, Math.round((this.width - 900) / 2) + 16);
     const width = this.changeWidths?.[entryKey] ?? Math.max(200, this.width - 2 * side);
     const geometry = this.diffHoverGeometry[id] ?? {anchor:"top_left", width:width-24, height:320};
-    trigger.on_mouse_move((event, cx) => {
-      const viewport = this.chatBounds ?? {y:0,height:this.viewH || 600};
-      const next = hoverGeometry(event.bounds, viewport, width);
-      if (JSON.stringify(next) !== JSON.stringify(this.diffHoverGeometry[id])) { this.diffHoverGeometry[id] = next; cx.notify(); }
-    });
-    const colors = {added:t.ansi2,removed:t.ansi1,hunk:t.ansi6,header:t.muted,context:t.foreground};
-    const escape = text => text.replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;");
-    const lines = diffLines(file), groups = diffGroups(lines);
-    const content = v_flex().w(geometry.width).max_h(geometry.height).rounded(10).border_1().border_color(t.input).bg(t.popover).shadow_lg().overflow_hidden()
-      .on_scroll_wheel((_event,cx) => cx.stop_propagation())
-      .child(div().h(36).flex_none().px(12).flex().items_center().text_size(12).font_semibold().child(file.path.split(/[\\/]/).at(-1)))
-      .child(v_flex().id(`hover-scroll-${id}`).h(Math.min(Math.max(64,geometry.height-38),Math.max(80,lines.length*18+16))).flex_none().overflow_y_scrollbar().py(8)
-        .children(groups.map((group,index) => div().px(10).w_full().min_w(0).flex_none()
-          .child(TextView.html(`hover-diff-${id}-${index}`,`<pre>${escape(group.text)}</pre>`).selectable(true).text_size(12).line_height("18px").text_color(colors[group.kind])
-            .when(Boolean(settings().font_family),el=>el.font_family(settings().font_family))))));
+    trigger
+      .on_hover((on, cx) => {
+        if (on) {
+          if (this.hoveredDiffId !== id) { this.hoveredDiffId = id; cx.notify(); }
+        } else if (this.hoveredDiffId === id) {
+          const seq = (this.hoveredDiffSeq = (this.hoveredDiffSeq ?? 0) + 1);
+          cx.timer?.after?.(320, (cx) => {
+            if (this.hoveredDiffSeq === seq && this.hoveredDiffId === id && this.hoveredDiffCard !== id) {
+              this.hoveredDiffId = null;
+              cx.notify();
+            }
+          });
+        }
+      })
+      .on_mouse_move((event, cx) => {
+        const viewport = this.chatBounds ?? {y:0,height:this.viewH || 600};
+        const next = hoverGeometry(event.bounds, viewport, width);
+        const prev = this.diffHoverGeometry[id];
+        if (!prev || next.anchor !== prev.anchor || next.width !== prev.width || next.height !== prev.height) {
+          this.diffHoverGeometry[id] = next;
+          cx.notify();
+        }
+      });
+    // Build the heavy HTML diff card lazily only for the currently hovered file.
+    let content;
+    if (this.hoveredDiffId === id) {
+      const colors = {added:t.ansi2,removed:t.ansi1,hunk:t.ansi6,header:t.muted,context:t.foreground};
+      const escape = text => text.replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;");
+      const { lines, groups } = cachedDiffGroups(file);
+      content = v_flex().w(geometry.width).max_h(geometry.height).rounded(10).border_1().border_color(t.input).bg(t.popover).shadow_lg().overflow_hidden()
+        .on_hover((on) => { this.hoveredDiffCard = on ? id : (this.hoveredDiffCard === id ? null : this.hoveredDiffCard); })
+        .on_scroll_wheel((_event,cx) => cx.stop_propagation())
+        .child(div().h(36).flex_none().px(12).flex().items_center().text_size(12).font_semibold().child(file.path.split(/[\\/]/).at(-1)))
+        .child(v_flex().id(`hover-scroll-${id}`).h(Math.min(Math.max(64,geometry.height-38),Math.max(80,lines.length*18+16))).flex_none().overflow_y_scrollbar().py(8)
+          .children(groups.map((group,index) => div().px(10).w_full().min_w(0).flex_none()
+            .child(TextView.html(`hover-diff-${id}-${index}`,`<pre>${escape(group.text)}</pre>`).selectable(true).text_size(12).line_height("18px").text_color(colors[group.kind])
+              .when(Boolean(settings().font_family),el=>el.font_family(settings().font_family))))));
+    } else {
+      content = div();
+    }
     return HoverCard.new(`diff-hover-${id}`).w_auto().self_start().flex_none()
       .open_delay(250).close_delay(250).anchor(geometry.anchor).trigger(trigger).content(content);
   }
 
   changeBlock(entry, t) {
-    const overview = changeOverview(entry.files), listKey = `file-list-${entry.key}`;
+    const overview = cachedChangeOverview(entry.files), listKey = `file-list-${entry.key}`;
     const expanded = this.open.has(listKey), files = expanded ? entry.files : entry.files.slice(0,3);
     const stats = (added,removed) => h_flex().gap(6).flex_none().text_size(12.5)
       .when(added!=null,el=>el.child(div().text_color(t.done).child(`+${added}`)))
@@ -3578,7 +3690,7 @@ export default class Chat extends View {
       .children(modes.map(item))
       .when(busy, (el) => el.child(div().px(10).py(6).text_size(11).text_color(t.dim).child("Codex can switch once it stops working.")));
     return Popover.new("mode-menu").anchor("bottom_right").open(Boolean(this.showModes))
-      .on_open_change((open, cx) => { this.showModes = open; if (open) this.readMode(cx); cx.notify(); })
+      .on_open_change((open, cx) => { this.showModes = open; if (open) this.readMode(cx, true); cx.notify(); })
       .trigger(div().id("mode").flex_none().h(30).px(10).flex().items_center().gap(5).rounded_full().cursor_pointer().text_size(12.5)
         .when(Boolean(this.showModes), (el) => el.bg(t.hover))
         .text_color(risky ? t.blocked : this.showModes ? t.foreground : t.muted)
@@ -3622,6 +3734,451 @@ export default class Chat extends View {
       .content(menu);
   }
 
+  scheduleScrollNotify(cx) {
+    const now = Date.now();
+    if (!cx?.timer?.after || now - (this.lastScrollNotifyAt ?? 0) >= 16) {
+      this.lastScrollNotifyAt = now;
+      this.scrollNotifyPending = false;
+      cx.notify();
+      return;
+    }
+    if (this.scrollNotifyPending) return;
+    this.scrollNotifyPending = true;
+    cx.timer.after(16, (cx) => {
+      this.scrollNotifyPending = false;
+      this.lastScrollNotifyAt = Date.now();
+      cx.notify();
+    });
+  }
+
+  resetOutline() {
+    this.entryHeights = new Map();
+    this.measuredInnerW = null;
+    this.bannerH = 0;
+    this.pendingJumpKey = null;
+    this.railItemHover = null;
+    this.railBubbleItem = null;
+    this.railBubbleIdx = -1;
+    this.railBubbleMounted = false;
+    this.railBubbleShown = false;
+    this.railBubbleOver = false;
+    this.railBubbleSeq = (this.railBubbleSeq ?? 0) + 1;
+    this.railTicksOff = 0;
+    this.railTicksH = 0;
+    this.hudTasksOff = 0;
+    this.hudTasksH = 0;
+    this.hoveredDiffId = null;
+    this.hoveredDiffCard = null;
+    this.readModeAt = 0;
+    this.readModePending = false;
+  }
+
+  showRailBubble(item, idx, cx) {
+    const seq = (this.railBubbleSeq = (this.railBubbleSeq ?? 0) + 1);
+    const same = this.railItemHover === item.key && this.railBubbleIdx === idx && this.railBubbleShown && this.railBubbleMounted;
+    this.railItemHover = item.key;
+    this.railBubbleItem = item;
+    this.railBubbleIdx = idx;
+    if (same) return;
+    if (!this.railBubbleMounted) {
+      this.railBubbleMounted = true;
+      if (cx?.timer?.after) {
+        this.railBubbleShown = false;
+        cx.notify();
+        cx.timer.after(16, (cx) => {
+          if (this.railBubbleSeq === seq && this.railBubbleMounted) {
+            this.railBubbleShown = true;
+            cx.notify();
+          }
+        });
+      } else {
+        this.railBubbleShown = true;
+        cx.notify();
+      }
+      return;
+    }
+    this.railBubbleShown = true;
+    cx.notify();
+  }
+
+  hideRailBubble(cx, immediate = false) {
+    const seq = (this.railBubbleSeq = (this.railBubbleSeq ?? 0) + 1);
+    if (immediate || !cx?.timer?.after) {
+      this.railItemHover = null;
+      this.railBubbleOver = false;
+      this.railBubbleShown = false;
+      this.railBubbleMounted = false;
+      this.railBubbleItem = null;
+      cx.notify();
+      return;
+    }
+    cx.timer.after(120, (cx) => {
+      if (this.railBubbleSeq !== seq || this.railBubbleOver) return;
+      this.railItemHover = null;
+      this.railBubbleShown = false;
+      cx.notify();
+      cx.timer.after(180, (cx) => {
+        if (this.railBubbleSeq !== seq || this.railBubbleShown || this.railBubbleOver) return;
+        this.railBubbleMounted = false;
+        this.railBubbleItem = null;
+        cx.notify();
+      });
+    });
+  }
+
+  jumpToPrompt(item, cx) {
+    if (!item) return;
+    this.hideRailBubble(cx, true);
+    const { start, ents } = this.shown();
+    if (item.entIndex < start) {
+      this.earlier = true;
+      this.frozenStart = null;
+      this.limit = Math.max(this.limit ?? PAGE, ents.length - item.entIndex + 10);
+      this.pendingJumpKey = item.key;
+      this.cacheShown?.(cx);
+      cx.notify();
+      return;
+    }
+    if (typeof promptOffsets !== "function" || typeof jumpOffset !== "function") return;
+    const shown = ents.slice(start);
+    const rendered = withPending(shown, this.pending);
+    const hasBanner = start > 0 || (start === 0 && Boolean(this.truncated));
+    const offsets = promptOffsets(rendered, this.entryHeights, { padTop: 24, bannerH: hasBanner ? (this.bannerH || 26) : 0 });
+    const targetY = offsets.get(item.key);
+    if (!Number.isFinite(targetY)) return;
+    const settled = typeof allMeasuredUpTo === "function"
+      ? allMeasuredUpTo(rendered, item.key, this.entryHeights)
+      : true;
+    this.pendingJumpKey = settled ? null : item.key;
+    this.off = jumpOffset(targetY, this.contentH, this.viewH, 20);
+    this.clamp();
+    cx.notify();
+  }
+
+  promptRail(prompts, activeKey, t) {
+    if (!prompts.length || this.viewH < 80 || this.width < 320) return null;
+    const maxRailH = Math.max(84, Math.min(340, this.viewH - 110));
+    const tickStep = prompts.length > 24 ? 10 : 12;
+    const railEstH = prompts.length * tickStep + 12;
+    const railContentH = this.railTicksCount === prompts.length && (this.railTicksH ?? 0) > 0 ? this.railTicksH : railEstH;
+    const railH = Math.min(maxRailH, railContentH);
+    const railMaxOff = Math.max(0, railContentH - railH);
+    const railOff = Math.max(0, Math.min(this.railTicksOff ?? 0, railMaxOff));
+    this.railTicksOff = railOff;
+    const railTop = Math.max(16, Math.round((this.viewH - railH) / 2));
+
+    const accent = t.accent ?? "#61afef";
+    const dim = t.dim ?? t.muted ?? "#6b7280";
+    const fg = t.foreground ?? "#d7dae0";
+    const muted = t.muted ?? dim;
+    const borderColor = t.border ?? "#363c46";
+    const popoverBg = t.popover ?? t.surface ?? "#21252b";
+    const surfaceBg = t.surface ?? "#2c313c";
+    const hoverBg = t.hover ?? "#383e4a";
+    const innerClamp = typeof clampInnerScroll === "function"
+      ? clampInnerScroll
+      : (off, dy, ch, vh) => Math.max(0, Math.min((off ?? 0) - dy, Math.max(0, (ch ?? 0) - (vh ?? 0))));
+
+    const hoveredIdx = this.railItemHover ? prompts.findIndex((p) => p.key === this.railItemHover) : -1;
+
+    const ticksInner = v_flex().id("prompt-rail-ticks-inner").absolute().left(0).right(0).top(-railOff).py(6).items_start()
+      .on_size_change((size, cx) => {
+        if (this.railTicksCount !== prompts.length || Math.abs((this.railTicksH ?? 0) - size.height) > 0.5) {
+          this.railTicksCount = prompts.length;
+          this.railTicksH = size.height;
+          cx.notify();
+        }
+      })
+      .children(prompts.map((item, i) => {
+        const isActive = item.key === activeKey;
+        const isHovered = i === hoveredIdx;
+        const dist = hoveredIdx >= 0 ? Math.abs(i - hoveredIdx) : 99;
+        const barW = isHovered ? 22 : isActive ? 20 : dist === 1 ? 14 : dist === 2 ? 12 : 10;
+        const barH = isHovered || isActive ? 3 : 2;
+        const barColor = isActive ? accent : isHovered ? fg : dist === 1 ? muted : dim;
+        return div().id(`rail-tick-${i}`).w(26).h(tickStep).flex_none().flex().items_center().pl(2).cursor_pointer()
+          .on_hover((on, cx) => {
+            if (on) this.showRailBubble(item, i, cx);
+            else if (this.railItemHover === item.key) this.hideRailBubble(cx);
+          })
+          .on_click((_e, cx) => this.jumpToPrompt(item, cx))
+          .child(div().id(`rail-bar-${i}`).w(barW).h(barH).rounded(2).bg(barColor)
+            .spring("width", { response: 180, damping: 0.78 })
+            .transition("height", { duration: 140, easing: "ease-out" }));
+      }));
+
+    const ticks = div().id("prompt-rail-wrap").absolute().left(8).top(railTop).w(26).h(railH).overflow_hidden()
+      .on_scroll_wheel((e, cx) => {
+        const prev = this.railTicksOff ?? 0;
+        this.railTicksOff = innerClamp(prev, e.delta.y, railContentH, railH);
+        cx.stop_propagation();
+        if (this.railTicksOff !== prev) this.scheduleScrollNotify(cx);
+      })
+      .child(ticksInner);
+
+    let bubble = null;
+    const activeBubble = this.railBubbleMounted ? (prompts.find((p) => p.key === this.railBubbleItem?.key) ?? this.railBubbleItem) : null;
+    if (activeBubble) {
+      const idx = prompts.findIndex((p) => p.key === activeBubble.key);
+      const effectiveIdx = idx >= 0 ? idx : Math.max(0, this.railBubbleIdx ?? 0);
+      const tickCenterY = railTop + 6 + effectiveIdx * tickStep + tickStep / 2 - railOff;
+      const bubbleTop = Math.max(16, Math.min(this.viewH - 64, Math.round(tickCenterY - 20)));
+      const shown = Boolean(this.railBubbleShown);
+      const isCurrent = activeBubble.key === activeKey;
+      bubble = h_flex().id("prompt-rail-bubble").absolute()
+        .left(shown ? 38 : 28).top(bubbleTop).max_w(276).px(11).py(8).gap(8).items_center()
+        .rounded(10).border_1().border_color(isCurrent ? accent : borderColor).bg(popoverBg).shadow_lg()
+        .opacity(shown ? 1 : 0).cursor_pointer()
+        .hover((s) => s.bg(hoverBg))
+        .spring("top", { response: 185, damping: 0.84 })
+        .spring("left", { response: 195, damping: 0.82 })
+        .transition("opacity", { duration: 150, easing: "ease-out" })
+        .on_hover((on, cx) => {
+          this.railBubbleOver = on;
+          if (on) {
+            this.railBubbleSeq = (this.railBubbleSeq ?? 0) + 1;
+            if (!this.railBubbleShown) { this.railBubbleShown = true; cx.notify(); }
+          } else {
+            this.hideRailBubble(cx);
+          }
+        })
+        .on_click((_e, cx) => this.jumpToPrompt(activeBubble, cx))
+        .child(div().w(3).h(16).flex_none().rounded(2).bg(isCurrent ? accent : dim))
+        .child(v_flex().flex_1().min_w(0).gap(2)
+          .child(h_flex().gap(6).items_center()
+            .child(div().text_size(10.5).font_semibold().text_color(isCurrent ? accent : dim).child(`#${activeBubble.number} / ${prompts.length}`))
+            .when(isCurrent, (el) => el.child(div().px(5).py(1).rounded(4).bg(surfaceBg).text_size(10).text_color(accent).child("Current")))
+            .when(!activeBubble.visible, (el) => el.child(div().px(5).py(1).rounded(4).bg(surfaceBg).text_size(10).text_color(dim).child("Earlier ↑"))))
+          .child(div().w_full().min_w(0).truncate().text_size(12.5).text_color(fg).child(activeBubble.text)));
+    }
+
+    return bubble ? [ticks, bubble] : [ticks];
+  }
+
+  hudLayoutState() {
+    const canShow = !this.dialog && this.viewH >= 120 && this.width >= 380 && typeof projectSummary === "function";
+    const sidebarOpen = typeof sidebarVisible === "function" && typeof layout === "function"
+      ? sidebarVisible(layout())
+      : false;
+    if (this.lastSidebarOpen !== undefined && this.lastSidebarOpen !== sidebarOpen) {
+      this.hudCollapsed = null;
+    }
+    this.lastSidebarOpen = sidebarOpen;
+    const autoCollapse = sidebarOpen || this.width < 960;
+    const collapsed = this.hudCollapsed ?? autoCollapse;
+    return { canShow, sidebarOpen, collapsed, expanded: canShow && !collapsed };
+  }
+
+  projectHudCard(prompts, t, hudState = this.hudLayoutState()) {
+    if (!hudState.canShow) return null;
+    const pane = typeof this.myPane === "function" ? this.myPane() : null;
+    const allSpaces = typeof spaces === "function" ? spaces() : [];
+    const space = allSpaces.find((s) => s.tabs?.some((tab) => tab.id === pane?.tab))
+      ?? allSpaces.find((s) => s.active) ?? null;
+    const term = typeof this.terminal === "function" ? this.terminal() : null;
+    const machine = typeof machineOf === "function" ? machineOf(this.term) : null;
+    const cur = typeof this.current === "function" ? this.current() : {};
+    const agentLabel = AGENTS[cur.kind] ?? null;
+    const modelLabel = typeof modelName === "function" && cur.model
+      ? [modelName(cur.cat?.models, cur.model), cur.effort].filter(Boolean).join(" · ")
+      : null;
+    const homeDir = typeof home === "function" ? home() : null;
+    const tasks = this.cachedTasks ?? { items: [], done: 0, inProgress: 0, total: 0, pct: 0, explanation: "" };
+    const changes = this.cachedSessionChanges ?? { count: 0, added: null, removed: null, files: [] };
+    const usageSnap = typeof this.currentUsageSnapshot === "function" ? this.currentUsageSnapshot() : null;
+    const quota = typeof quotaSummary === "function" ? quotaSummary(usageSnap) : null;
+    const info = projectSummary({
+      space,
+      pane,
+      term,
+      machine,
+      agentLabel,
+      modelLabel,
+      context: this.t?.context ?? null,
+      changes,
+      promptCount: prompts.length,
+      running: this.running ?? null,
+      homeDir,
+    });
+
+    const accent = t.accent ?? "#61afef";
+    const doneColor = t.done ?? "#98c379";
+    const workingColor = t.working ?? "#e5c07b";
+    const blockedColor = t.blocked ?? "#d19a66";
+    const removedColor = t.ansi1 ?? "#e06c75";
+    const fg = t.foreground ?? "#d7dae0";
+    const muted = t.muted ?? "#9da5b4";
+    const dim = t.dim ?? muted;
+    const borderColor = t.border ?? "#363c46";
+    const surfaceBg = t.surface ?? "#2c313c";
+    const hoverBg = t.hover ?? "#383e4a";
+    const popoverBg = t.popover ?? "#21252b";
+    const statusColor = info.status === "working" ? workingColor
+      : info.status === "blocked" ? blockedColor
+      : info.status === "done" ? doneColor
+      : accent;
+
+    const collapsed = hudState.collapsed;
+    const toggle = (_e, cx) => { this.hudCollapsed = !collapsed; cx.notify(); };
+    const toggleDiff = (_e, cx) => {
+      if (hudState.sidebarOpen) {
+        run("layout.hide", { id: "panel" });
+        cx.notify();
+      } else {
+        this.openChanges({ files: info.changes.files }, cx, 0);
+      }
+    };
+
+    if (collapsed) {
+      const pillQuotaColor = quota?.fiveHour?.tone === "crit" ? blockedColor
+        : quota?.fiveHour?.tone === "warn" ? workingColor
+        : doneColor;
+      return h_flex().id("hud-pill").absolute().top(10).right(16).h(28).px(10).gap(7).items_center().rounded_full()
+        .border_1().border_color(borderColor).bg(popoverBg).shadow_md().cursor_pointer()
+        .hover((s) => s.bg(hoverBg))
+        .on_scroll_wheel((_e, cx) => cx.stop_propagation())
+        .on_click(toggle)
+        .child(div().size(7).flex_none().rounded_full().bg(statusColor))
+        .child(div().max_w(130).truncate().text_size(12).font_medium().text_color(fg).child(info.name))
+        .when(Boolean(info.branch), (el) => el.child(div().max_w(90).truncate().text_size(11).text_color(accent).child(info.branch)))
+        .when(Boolean(quota?.fiveHour), (el) => el.child(div().flex_none().text_size(10.5).font_medium()
+          .text_color(pillQuotaColor).child(`5h ${quota.fiveHour.remainingPct}%`)))
+        .when(tasks.total > 0, (el) => el.child(div().flex_none().px(5).py(1).rounded(4).bg(surfaceBg)
+          .text_size(10.5).font_semibold().text_color(tasks.done === tasks.total ? doneColor : accent)
+          .child(`${tasks.done}/${tasks.total}`)))
+        .child(div().flex_none().text_size(10).text_color(dim).child("▾"));
+    }
+
+    const barMaxW = 226;
+    const ctxFillW = info.context ? Math.max(info.context.pct > 0 ? 4 : 0, Math.round((barMaxW * info.context.pct) / 100)) : 0;
+    const ctxColor = info.context?.pct >= 90 ? blockedColor : info.context?.pct >= 75 ? workingColor : accent;
+    const taskFillW = tasks.total > 0 ? Math.max(tasks.pct > 0 ? 4 : 0, Math.round((barMaxW * tasks.pct) / 100)) : 0;
+    const taskBarColor = tasks.total > 0 && tasks.done === tasks.total ? doneColor : accent;
+    const quotaRow = (id, label, win) => {
+      const color = !win ? dim : win.tone === "crit" ? blockedColor : win.tone === "warn" ? workingColor : doneColor;
+      const fillW = win && win.remainingPct > 0 ? Math.max(4, Math.round((barMaxW * win.remainingPct) / 100)) : 0;
+      return v_flex().id(`hud-quota-${id}`).w_full().gap(3)
+        .child(h_flex().w_full().items_center().justify_between().text_size(11)
+          .child(h_flex().gap(6).items_center()
+            .child(div().w(20).flex_none().text_color(dim).child(label))
+            .child(div().font_medium().text_color(win ? color : dim)
+              .child(win ? `${win.remainingPct}% left` : "—")))
+          .child(div().text_color(dim).child(win?.resetText ? `↻ ${win.resetText}` : "")))
+        .child(div().w_full().h(4).rounded(2).bg(surfaceBg).overflow_hidden()
+          .when(fillW > 0, (bar) => bar.child(div().h(4).w(fillW).rounded(2).bg(color))));
+    };
+    const refreshQuota = (_e, cx) => {
+      cx.stop_propagation();
+      if (term && cur.kind && typeof this.loadUsageLimits === "function") {
+        this.loadUsageLimits(term, cur.kind, cx, true);
+      }
+    };
+    const maxTaskH = Math.max(88, Math.min(168, this.viewH - 250));
+    const taskEstH = tasks.items.length * 22;
+    const taskContentH = this.hudTasksCount === tasks.items.length && (this.hudTasksH ?? 0) > 0 ? this.hudTasksH : taskEstH;
+    const taskViewH = Math.min(maxTaskH, taskContentH);
+    const taskMaxOff = Math.max(0, taskContentH - taskViewH);
+    const taskOff = Math.max(0, Math.min(this.hudTasksOff ?? 0, taskMaxOff));
+    this.hudTasksOff = taskOff;
+    const taskThumbH = taskMaxOff > 0 ? Math.max(18, Math.round((taskViewH * taskViewH) / taskContentH)) : 0;
+    const taskThumbTop = taskMaxOff > 0 ? Math.round((taskOff / taskMaxOff) * (taskViewH - taskThumbH)) : 0;
+    const hudClamp = typeof clampInnerScroll === "function"
+      ? clampInnerScroll
+      : (off, dy, ch, vh) => Math.max(0, Math.min((off ?? 0) - dy, Math.max(0, (ch ?? 0) - (vh ?? 0))));
+    const taskThumbColor = t.input ?? borderColor;
+
+    return v_flex().id("hud-card").absolute().top(12).right(16).w(252).rounded(11)
+      .border_1().border_color(borderColor).bg(popoverBg).shadow_lg().overflow_hidden()
+      .on_scroll_wheel((_e, cx) => cx.stop_propagation())
+      .child(h_flex().id("hud-toggle").w_full().px(12).py(8).gap(7).items_center().cursor_pointer()
+        .hover((s) => s.bg(hoverBg))
+        .on_click(toggle)
+        .child(div().size(8).flex_none().rounded_full().bg(statusColor))
+        .child(div().flex_1().min_w(0).truncate().text_size(12.5).font_semibold().text_color(fg).child(info.name))
+        .child(div().flex_none().text_size(11).text_color(dim).child("−")))
+      .child(v_flex().w_full().px(12).pb(9).gap(6)
+        .child(h_flex().w_full().min_w(0).flex_wrap().gap(5).items_center()
+          .when(Boolean(info.branch), (el) => el.child(div().max_w(132).truncate().px(6).py(2).rounded(5).bg(surfaceBg)
+            .text_size(11).text_color(accent).tooltip(`Branch: ${info.branch}`).child(`⎇ ${info.branch}`)))
+          .child(div().max_w(110).truncate().px(6).py(2).rounded(5).bg(surfaceBg)
+            .text_size(11).text_color(info.isRemote ? workingColor : muted).child(info.machine))
+          .when(Boolean(info.agentLabel), (el) => el.child(div().flex_none().text_size(11).text_color(dim).child(info.agentLabel))))
+        .when(Boolean(info.displayCwd), (el) => el.child(div().w_full().min_w(0).truncate().text_size(11.5).text_color(muted)
+          .tooltip(info.cwd).child(info.displayCwd)))
+        .when(Boolean(info.modelLabel), (el) => el.child(h_flex().w_full().min_w(0).gap(8).items_center().justify_between().text_size(11)
+          .child(div().flex_none().text_color(dim).child("Model"))
+          .child(div().min_w(0).truncate().text_color(muted).child(info.modelLabel))))
+        .when(Boolean(info.context), (el) => el.child(v_flex().w_full().gap(4)
+          .child(h_flex().w_full().items_center().justify_between().text_size(11)
+            .child(div().text_color(dim).child("Context"))
+            .child(div().text_color(muted).child(`${formatTokens(info.context.used)} / ${formatTokens(info.context.window)} · ${info.context.pct}%`)))
+          .child(div().w_full().h(4).rounded(2).bg(surfaceBg).overflow_hidden()
+            .when(ctxFillW > 0, (bar) => bar.child(div().h(4).w(ctxFillW).rounded(2).bg(ctxColor))))))
+        .when(info.changes.count > 0, (el) => el.child(h_flex().id("hud-changes").w_full().px(7).py(5).gap(6).items_center().justify_between()
+          .rounded(6).bg(surfaceBg).cursor_pointer().hover((s) => s.bg(hoverBg))
+          .on_click(toggleDiff)
+          .child(div().min_w(0).truncate().text_size(11.5).text_color(fg)
+            .child(hudState.sidebarOpen ? "Hide diff" : `${info.changes.count} ${info.changes.count === 1 ? "file" : "files"} changed`))
+          .child(h_flex().flex_none().gap(5).text_size(11)
+            .when(info.changes.added != null, (s) => s.child(div().text_color(doneColor).child(`+${info.changes.added}`)))
+            .when(info.changes.removed != null, (s) => s.child(div().text_color(removedColor).child(`−${info.changes.removed}`)))))))
+      .when(Boolean(quota), (el) => el.child(v_flex().id("hud-quota").w_full().px(12).py(8).gap(6).border_t(1).border_color(borderColor)
+        .child(h_flex().w_full().items_center().justify_between()
+          .child(div().text_size(11).font_semibold().text_color(dim).child("Account Quota"))
+          .child(div().id("hud-quota-refresh").px(5).py(1).rounded(4).cursor_pointer().text_size(11)
+            .text_color(this.limitsLoading ? accent : dim).hover((s) => s.bg(hoverBg).text_color(fg))
+            .tooltip("Refresh 5h / 7d quota")
+            .on_click(refreshQuota)
+            .child(this.limitsLoading ? "…" : "↻")))
+        .child(quotaRow("5h", "5h", quota.fiveHour))
+        .child(quotaRow("7d", "7d", quota.sevenDay))))
+      .child(v_flex().w_full().px(12).py(8).gap(6).border_t(1).border_color(borderColor)
+        .child(h_flex().w_full().items_center().justify_between()
+          .child(div().text_size(11).font_semibold().text_color(dim).child("Task Progress"))
+          .child(div().text_size(11).font_semibold()
+            .text_color(tasks.total > 0 ? taskBarColor : statusColor)
+            .child(tasks.total > 0 ? `${tasks.done}/${tasks.total}` : info.statusLabel)))
+        .when(tasks.total > 0, (el) => el
+          .child(div().w_full().h(4).rounded(2).bg(surfaceBg).overflow_hidden()
+            .when(taskFillW > 0, (bar) => bar.child(div().h(4).w(taskFillW).rounded(2).bg(taskBarColor))))
+          .child(div().id("hud-tasks").relative().w_full().h(taskViewH).overflow_hidden()
+            .on_scroll_wheel((e, cx) => {
+              this.hudTasksOff = hudClamp(this.hudTasksOff ?? 0, e.delta.y, taskContentH, taskViewH);
+              cx.stop_propagation();
+              cx.notify();
+            })
+            .child(v_flex().id("hud-tasks-inner").absolute().left(0).right(0).top(-taskOff).gap(4)
+              .on_size_change((size, cx) => {
+                if (this.hudTasksCount !== tasks.items.length || Math.abs((this.hudTasksH ?? 0) - size.height) > 0.5) {
+                  this.hudTasksCount = tasks.items.length;
+                  this.hudTasksH = size.height;
+                  cx.notify();
+                }
+              })
+              .children(tasks.items.map((step, idx) => {
+                const active = step.status === "in_progress";
+                const completed = step.status === "completed";
+                const failed = step.status === "failed";
+                const icon = active
+                  ? div().w(13).flex_none().text_size(11).text_color(accent).frames(SPINNER, 90)
+                  : div().w(13).flex_none().text_size(11)
+                    .text_color(completed ? doneColor : failed ? blockedColor : dim)
+                    .child(completed ? "✓" : failed ? "✕" : step.status === "skipped" ? "–" : "○");
+                const label = active && step.activeForm ? step.activeForm : step.text;
+                return h_flex().id(`hud-step-${idx}`).w_full().min_w(0).gap(6).items_center().tooltip(step.text)
+                  .child(icon)
+                  .child(div().flex_1().min_w(0).truncate().text_size(11.5)
+                    .when(active, (txt) => txt.font_medium())
+                    .text_color(active ? fg : completed ? muted : dim)
+                    .child(label));
+              })))
+            .when(taskMaxOff > 0, (el) => el.child(div().absolute().right(0).top(taskThumbTop).w(3).h(taskThumbH).rounded(2).bg(taskThumbColor)))))
+        .when(tasks.total === 0, (el) => el.child(h_flex().w_full().min_w(0).gap(6).items_center()
+          .when(info.status === "working", (row) => row.child(div().flex_none().text_size(11).text_color(workingColor).frames(SPINNER, 90)))
+          .child(div().flex_1().min_w(0).truncate().text_size(11.5).text_color(muted)
+            .child(info.status === "working" ? info.statusLabel : `${info.promptCount} ${info.promptCount === 1 ? "prompt" : "prompts"} in session`)))));
+  }
+
   body(t) {
     this.settle();
     const { start, ents } = this.shown();
@@ -3649,10 +4206,60 @@ export default class Chat extends View {
     const lastRendered = rendered.at(-1);
     const streamMt = !lastRendered ? 0 : ["assistant", "tools", "thinking"].includes(lastRendered.kind) ? 8 : 18;
     const runMt = streamText ? 8 : streamMt;
-    // The conversation sits in a centered column as wide as the message card.
+    const hasOutline = typeof promptItems === "function" && typeof promptOffsets === "function"
+      && typeof jumpOffset === "function" && typeof activePromptKey === "function";
+    const prompts = hasOutline ? promptItems(ents, start) : [];
+    const hasRail = prompts.length > 0 && this.width >= 320;
+    const hasBanner = start > 0 || (start === 0 && Boolean(this.truncated));
+    if (!hasBanner) this.bannerH = 0;
+    const offsets = hasOutline
+      ? promptOffsets(rendered, this.entryHeights, { padTop: 24, bannerH: hasBanner ? (this.bannerH || 26) : 0 })
+      : null;
+    const activeKey = hasOutline
+      ? activePromptKey(prompts, offsets, { off: this.off, contentH: this.contentH, viewH: this.viewH })
+      : null;
+    const hudState = typeof this.hudLayoutState === "function"
+      ? this.hudLayoutState()
+      : { canShow: false, sidebarOpen: false, collapsed: true, expanded: false };
+    // The conversation sits in a centered column as wide as the message card,
+    // reserving space on the right whenever the HUD card is expanded.
     const side = Math.max(18, Math.round((this.width - 900) / 2) + 16);
-    const content = v_flex().id("content").absolute().left(0).right(0).top(this.contentH > 0 ? this.viewH - this.contentH + this.off : 0).px(side).py(24).gap(0)
+    let leftSide = hasRail ? Math.max(side, 38) : side;
+    let rightSide = side;
+    if (hudState.expanded && rightSide < 280) {
+      rightSide = 280;
+      leftSide = Math.max(hasRail ? 38 : 18, Math.round((this.width - rightSide - 900) / 2));
+    }
+    this.contentInnerW = Math.max(200, this.width - leftSide - rightSide);
+    if (this.measuredInnerW != null && Math.abs(this.measuredInnerW - this.contentInnerW) > 2) {
+      this.entryHeights?.clear?.();
+    }
+    this.measuredInnerW = this.contentInnerW;
+    const canCull = hasOutline && typeof isRowInViewport === "function"
+      && this.viewH > 0 && this.contentH > this.viewH + 120 && !this.pendingJumpKey;
+    const scrollTopY = canCull ? Math.max(0, this.contentH - this.viewH - this.off) : 0;
+    const content = v_flex().id("content").absolute().left(0).right(0).top(this.contentH > 0 ? this.viewH - this.contentH + this.off : 0).pl(leftSide).pr(rightSide).py(24).gap(0)
       .on_size_change((size, cx) => {
+        if (this.pendingJumpKey && hasOutline) {
+          this.anchorCard = false;
+          this.earlier = false;
+          this.grew = false;
+          this.contentH = size.height;
+          const freshOffsets = promptOffsets(rendered, this.entryHeights, { padTop: 24, bannerH: hasBanner ? (this.bannerH || 26) : 0 });
+          const targetY = freshOffsets.get(this.pendingJumpKey);
+          if (Number.isFinite(targetY)) {
+            this.off = jumpOffset(targetY, this.contentH, this.viewH, 20);
+            const settled = typeof allMeasuredUpTo === "function"
+              ? allMeasuredUpTo(rendered, this.pendingJumpKey, this.entryHeights)
+              : Boolean(this.entryHeights?.has(this.pendingJumpKey));
+            if (settled) this.pendingJumpKey = null;
+          } else {
+            this.pendingJumpKey = null;
+          }
+          this.clamp();
+          cx.notify();
+          return;
+        }
         if (size.height === this.contentH) { this.anchorCard = false; return; }
         // Position from the measured top, not the new bottom: height changes
         // must not move the whole page for a frame before this correction.
@@ -3664,11 +4271,13 @@ export default class Chat extends View {
         this.clamp();
         cx.notify();
       })
-      .when(start > 0, (el) => el.child(h_flex().w_full().justify_center().child(
-        div().id("earlier").px(10).py(4).rounded(8).cursor_pointer().bg(t.surface).text_size(12).text_color(t.muted)
+      .when(start > 0, (el) => el.child(h_flex().id("chat-banner-earlier").w_full().justify_center()
+        .on_size_change((size) => { this.bannerH = size.height; })
+        .child(div().id("earlier").px(10).py(4).rounded(8).cursor_pointer().bg(t.surface).text_size(12).text_color(t.muted)
           .hover((s) => s.bg(t.hover)).on_click((_e, cx) => { this.earlier = true; this.limit += PAGE; this.cacheShown(cx); cx.notify(); })
           .child(`Show earlier (${start})`))))
-      .when(start === 0 && Boolean(this.truncated), (el) => el.child(h_flex().w_full().justify_center()
+      .when(start === 0 && Boolean(this.truncated), (el) => el.child(h_flex().id("chat-banner-history").w_full().justify_center()
+        .on_size_change((size) => { this.bannerH = size.height; })
         .child(div().id("load-earlier-history").px(10).py(4).rounded(8).cursor_pointer().bg(t.surface).text_size(12).text_color(t.muted)
           .hover(style => style.bg(t.hover)).on_click((_e, cx) => this.loadEarlier(cx))
           .child(this.historyLoading ? "Loading earlier history…" : "Load earlier history"))))
@@ -3676,14 +4285,42 @@ export default class Chat extends View {
         const previous = entries[index - 1];
         const tight = previous && ((["assistant", "tools", "thinking"].includes(previous.kind) && ["assistant", "tools", "thinking"].includes(entry.kind)) || entry.kind === "changes");
         const completed = entry.kind === "notice" && entry.event === "completed";
+        const mt = typeof rowMargin === "function" ? rowMargin(entries, index) : (index ? completed ? 0 : tight ? 8 : 18 : 0);
+        const rowKey = typeof rowKeyOf === "function" ? rowKeyOf(entry, index) : (entry.key ?? (entry.kind === "pending" ? `pending-${entry.index}` : `row-${index}`));
+        const measuredH = this.entryHeights?.get?.(rowKey);
+        const rowY = offsets?.get?.(rowKey);
+        if (canCull && index < entries.length - 1
+          && Number.isFinite(measuredH) && measuredH >= 0 && Number.isFinite(rowY)
+          && this.hovered !== entry.key
+          && !isRowInViewport(rowY, measuredH, scrollTopY, this.viewH, 560)) {
+          return div().id(`ph-${rowKey}`).w_full().h(measuredH).mt(mt);
+        }
         const copyReply = copyAtChange.get(entry.key);
-        return v_flex().w_full().mt(index ? completed ? 0 : tight ? 8 : 18 : 0).child(entry.kind === "pending"
-          ? this.queued(entry.message, entry.index, t) : copyReply
-            ? v_flex().id(`copy-after-${entry.key}`).w_full().on_hover(this.hover(copyReply.key))
-              .child(this.entry(entry, t, index === entries.length - 1, entries[index + 1]?.kind))
-              .child(this.replyCopy(copyReply, t))
-            : this.entry(entry, t, index === entries.length - 1,
-              deferCopy.has(entry.key) ? "changes" : entries[index + 1]?.kind));
+        return v_flex().id(`wrap-${rowKey}`).w_full().mt(mt)
+          .on_size_change((size, cx) => {
+            this.entryHeights ??= new Map();
+            if (this.entryHeights.get(rowKey) === size.height) return;
+            this.entryHeights.set(rowKey, size.height);
+            if (this.pendingJumpKey && hasOutline && this.contentH > 0) {
+              const freshOffsets = promptOffsets(rendered, this.entryHeights, { padTop: 24, bannerH: hasBanner ? (this.bannerH || 26) : 0 });
+              const targetY = freshOffsets.get(this.pendingJumpKey);
+              if (Number.isFinite(targetY)) {
+                const nextOff = jumpOffset(targetY, this.contentH, this.viewH, 20);
+                const settled = typeof allMeasuredUpTo === "function"
+                  ? allMeasuredUpTo(rendered, this.pendingJumpKey, this.entryHeights)
+                  : rowKey === this.pendingJumpKey;
+                if (settled) this.pendingJumpKey = null;
+                if (nextOff !== this.off) { this.off = nextOff; this.clamp(); cx.notify(); }
+              }
+            }
+          })
+          .child(entry.kind === "pending"
+            ? this.queued(entry.message, entry.index, t) : copyReply
+              ? v_flex().id(`copy-after-${entry.key}`).w_full()
+                .child(this.entry(entry, t, index === entries.length - 1, entries[index + 1]?.kind))
+                .child(this.replyCopy(copyReply, t))
+              : this.entry(entry, t, index === entries.length - 1,
+                deferCopy.has(entry.key) ? "changes" : entries[index + 1]?.kind));
       }))
       .when(Boolean(streamText), (el) => el.child(v_flex().w_full().mt(streamMt).child(this.entry({ kind: "assistant", text: streamText, key: "streaming" }, t, true))))
       .when(Boolean(this.running), (el) => el.child(v_flex().w_full().mt(runMt).child(this.runningView(t))))
@@ -3695,7 +4332,13 @@ export default class Chat extends View {
         this.viewH = size.height; this.width = size.width; this.clamp(); cx.notify();
       })
       .on_mouse_move(event => { this.chatBounds = event.bounds; })
-      .on_scroll_wheel((e, cx) => { this.off += e.delta.y; this.clamp(); cx.notify(); })
+      .on_scroll_wheel((e, cx) => {
+        this.pendingJumpKey = null;
+        const prev = this.off;
+        this.off += e.delta.y;
+        this.clamp();
+        if (this.off !== prev) this.scheduleScrollNotify(cx);
+      })
       .child(content);
 
     // A thin scroll thumb, and a way back to the newest message.
@@ -3705,10 +4348,17 @@ export default class Chat extends View {
       const top = (1 - this.off / max) * (this.viewH - thumb);
       scroll.child(div().absolute().right(3).top(top).w(4).h(thumb).rounded(2).bg(t.border));
     }
+    const rail = typeof this.promptRail === "function" ? this.promptRail(prompts, activeKey, t) : null;
+    if (rail) {
+      if (Array.isArray(rail)) for (const node of rail) scroll.child(node);
+      else scroll.child(rail);
+    }
+    const hud = typeof this.projectHudCard === "function" ? this.projectHudCard(prompts, t, hudState) : null;
+    if (hud) scroll.child(hud);
     if (this.off > 40) {
       scroll.child(div().id("latest").absolute().bottom(12).right(16).px(10).py(5).rounded(12).cursor_pointer()
         .bg(t.popover).border_1().border_color(t.border).text_size(12).text_color(t.foreground)
-        .hover((s) => s.bg(t.hover)).on_click((_e, cx) => { this.off = 0; cx.notify(); }).child("↓ Latest"));
+        .hover((s) => s.bg(t.hover)).on_click((_e, cx) => { this.pendingJumpKey = null; this.off = 0; cx.notify(); }).child("↓ Latest"));
     }
     if (!this.t && !this.pending.length) {
       const term = this.terminal(), name = AGENTS[agentKind(term)] ?? "The agent";

@@ -36,14 +36,14 @@ import { splitMarkdownTables } from "./table.js";
 import { sidebarVisible, hoverGeometry } from "./hover-diff.js";
 import { fileLink, previewKey, previewLayout } from "./preview.js";
 import { diffLines, diffGroups } from "./diff.js";
-import { compactSettings, toolSummary, summaryLine, commandPreview } from "./display.js";
+import { compactSettings, toolSummary, summaryLine, commandPreview, foldThoughtProcess } from "./display.js";
 import { toolDetails, withChanges, changeOverview } from "./activity.js";
 import { ChatAttention } from "./attention.js";
 import { IdentifyFeedback, identifyKey } from "./identify.js";
 import { Outbox, outboxScope } from "./outbox.js";
 import { herdr, chatTab, away, hide, show, switchView } from "./backstage.js";
 import { promptItems, promptOffsets, jumpOffset, activePromptKey, rowMargin, rowKeyOf, allMeasuredUpTo, clampInnerScroll, isRowInViewport } from "./outline.js";
-import { extractTasks, summarizeSessionChanges, formatTokens, projectSummary, parseQuotaFromScreen, quotaSummary } from "./progress.js";
+import { extractTasks, summarizeSessionChanges, formatTokens, projectSummary, parseQuotaFromScreen, quotaSummary, extractSubagents } from "./progress.js";
 
 const ASK_FIRST = "Answer the question above first.";
 
@@ -2721,15 +2721,18 @@ export default class Chat extends View {
       this.displayCount = entries.length;
       this.displayRevision = this.t?.revision;
       this.displayEntries = withChanges(compactSettings(entries));
+      this.foldedEntries = typeof foldThoughtProcess === "function"
+        ? foldThoughtProcess(this.displayEntries)
+        : this.displayEntries;
       this.cachedTasks = typeof extractTasks === "function" ? extractTasks(entries) : null;
       this.cachedSessionChanges = typeof summarizeSessionChanges === "function" ? summarizeSessionChanges(this.displayEntries) : null;
     }
-    let ents = this.displayEntries;
-    // Searching: only what matches, the newest 200.
+    let ents = this.foldedEntries ?? this.displayEntries;
+    // Searching: search unfolded entries so matches inside thinking/tools are visible.
     const q = this.searching ? this.search.value().trim().toLowerCase() : "";
     if (q) {
       const text = (e) => [e.text, e.title, e.detail, ...(e.items ?? []).flatMap((i) => [i.name, i.summary, i.result])].filter(Boolean).join("\n").toLowerCase();
-      ents = ents.filter((e) => text(e).includes(q));
+      ents = this.displayEntries.filter((e) => text(e).includes(q));
       this.matches = ents.length;
       return { start: Math.max(0, ents.length - 200), ents };
     }
@@ -3211,6 +3214,7 @@ export default class Chat extends View {
         .child(this.reply(e, t))
         .when(nextKind !== "tools" && nextKind !== "changes", row => row.child(this.replyCopy(e, t)));
     }
+    if (e.kind === "thought_group") return this.thoughtGroupView(e, t, last);
     if (e.kind === "thinking") return this.thinkingView(e, t, last);
     if (e.kind === "notice") {
       const at = new Date(e.timestamp);
@@ -3244,17 +3248,52 @@ export default class Chat extends View {
         .size(18).opacity(isCopied ? 1 : 0.32).hover((s) => s.opacity(1).bg(t.hover).text_color(t.foreground))));
   }
 
+  thoughtGroupView(e, t, last) {
+    const id = e.key, open = this.open.has(id);
+    const working = last && !e.hasReply && this.terminal()?.status === "working";
+    const parts = [];
+    if (e.thoughtCount > 1) parts.push(`${e.thoughtCount} thoughts`);
+    if (e.toolCount > 0) parts.push(`${e.toolCount} ${e.toolCount === 1 ? "tool" : "tools"}`);
+    const label = working
+      ? (e.toolCount > 0 ? `Thinking · ${e.toolCount} ${e.toolCount === 1 ? "tool" : "tools"}` : "Thinking…")
+      : (parts.length ? `Thought · ${parts.join(" · ")}` : "Thought");
+    return v_flex().w_full().min_w(0)
+      .child(h_flex().id(id).w_auto().self_start().px(8).py(4).gap(6).items_center().rounded(8)
+        .cursor_pointer().text_size(12.5).text_color(open ? t.foreground : t.muted)
+        .hover((s) => s.bg(t.hover).text_color(t.foreground))
+        .on_click((_ev, cx) => this.toggleCard(id, cx, open))
+        .when(working, (el) => el.child(div().flex_none().text_size(11.5).text_color(t.working).frames(SPINNER, 90)))
+        .child(div().font_medium().child(label))
+        .child(svg(`mods/chat/icons/${open ? "chevron-down" : "chevron"}.svg`).size(12).flex_none().text_color(t.dim)))
+      .when(open, (el) => el.child(v_flex().mt(6).pl(12).py(2).gap(8).border_l(2).border_color(t.border)
+        .children((e.steps ?? []).map((step, idx) => {
+          if (step.kind === "thinking") {
+            return div().w_full().min_w(0).text_size(12.5).line_height("20px").text_color(t.muted)
+              .child(this.markdown(`tg-think-${step.key ?? idx}`, step.text ?? ""));
+          }
+          if (step.kind === "tools") {
+            return this.tools(step, t, false);
+          }
+          if (step.kind === "assistant") {
+            return div().w_full().min_w(0).text_size(13).line_height("21px").text_color(t.muted)
+              .child(this.markdown(`tg-note-${step.key ?? idx}`, step.text ?? ""));
+          }
+          return div();
+        }))));
+  }
+
   thinkingView(e, t, last) {
     const id = `think-${e.key}`, open = this.open.has(id);
     const working = last && this.terminal()?.status === "working";
     return v_flex().w_full().min_w(0)
-      .child(h_flex().id(id).px(4).py(3).gap(8).items_center().cursor_pointer().text_color(t.dim)
-        .hover(s => s.text_color(t.muted))
+      .child(h_flex().id(id).w_auto().self_start().px(8).py(4).gap(6).items_center().rounded(8)
+        .cursor_pointer().text_size(12.5).text_color(open ? t.foreground : t.muted)
+        .hover((s) => s.bg(t.hover).text_color(t.foreground))
         .on_click((_e, cx) => this.toggleCard(id, cx, open))
-        .child(svg(`mods/chat/icons/${open ? "chevron-down" : "chevron"}.svg`).size(12).flex_none())
-        .child(div().flex_none().text_size(12).child(working ? "Thinking…" : "Thought process"))
-        .when(!open, el => el.child(div().flex_1().min_w(0).truncate().text_size(12).child(summaryLine(e.text)))))
-      .when(open, el => el.child(div().mt(4).pl(12).border_l(2).border_color(t.border).text_size(12.5).line_height("20px").text_color(t.muted)
+        .when(working, (el) => el.child(div().flex_none().text_size(11.5).text_color(t.working).frames(SPINNER, 90)))
+        .child(div().font_medium().child(working ? "Thinking…" : "Thought"))
+        .child(svg(`mods/chat/icons/${open ? "chevron-down" : "chevron"}.svg`).size(12).flex_none().text_color(t.dim)))
+      .when(open, el => el.child(div().mt(6).pl(12).border_l(2).border_color(t.border).text_size(12.5).line_height("20px").text_color(t.muted)
         .child(this.markdown(`think-md-${e.key}`, e.text))));
   }
 
@@ -3767,6 +3806,8 @@ export default class Chat extends View {
     this.railTicksH = 0;
     this.hudTasksOff = 0;
     this.hudTasksH = 0;
+    this.hudSubOff = 0;
+    this.hudSubH = 0;
     this.hoveredDiffId = null;
     this.hoveredDiffCard = null;
     this.readModeAt = 0;
@@ -3987,6 +4028,14 @@ export default class Chat extends View {
     const changes = this.cachedSessionChanges ?? { count: 0, added: null, removed: null, files: [] };
     const usageSnap = typeof this.currentUsageSnapshot === "function" ? this.currentUsageSnapshot() : null;
     const quota = typeof quotaSummary === "function" ? quotaSummary(usageSnap) : null;
+    const subagents = typeof extractSubagents === "function"
+      ? extractSubagents({
+          termAddress: this.term,
+          allTerminals: typeof terminals === "function" ? terminals() : [],
+          entries: this.t?.entries ?? [],
+        })
+      : [];
+    const activeSubCount = subagents.filter((s) => s.status === "working" || s.status === "blocked").length;
     const info = projectSummary({
       space,
       pane,
@@ -4043,6 +4092,9 @@ export default class Chat extends View {
         .when(Boolean(info.branch), (el) => el.child(div().max_w(90).truncate().text_size(11).text_color(accent).child(info.branch)))
         .when(Boolean(quota?.fiveHour), (el) => el.child(div().flex_none().text_size(10.5).font_medium()
           .text_color(pillQuotaColor).child(`5h ${quota.fiveHour.remainingPct}%`)))
+        .when(subagents.length > 0, (el) => el.child(div().flex_none().px(5).py(1).rounded(4).bg(surfaceBg)
+          .text_size(10.5).font_semibold().text_color(activeSubCount > 0 ? workingColor : accent)
+          .child(`Sub ${subagents.length}`)))
         .when(tasks.total > 0, (el) => el.child(div().flex_none().px(5).py(1).rounded(4).bg(surfaceBg)
           .text_size(10.5).font_semibold().text_color(tasks.done === tasks.total ? doneColor : accent)
           .child(`${tasks.done}/${tasks.total}`)))
@@ -4087,7 +4139,7 @@ export default class Chat extends View {
       : (off, dy, ch, vh) => Math.max(0, Math.min((off ?? 0) - dy, Math.max(0, (ch ?? 0) - (vh ?? 0))));
     const taskThumbColor = t.input ?? borderColor;
 
-    return v_flex().id("hud-card").absolute().top(12).right(16).w(252).rounded(11)
+    const mainCard = v_flex().id("hud-card").w_full().rounded(11)
       .border_1().border_color(borderColor).bg(popoverBg).shadow_lg().overflow_hidden()
       .on_scroll_wheel((_e, cx) => cx.stop_propagation())
       .child(h_flex().id("hud-toggle").w_full().px(12).py(8).gap(7).items_center().cursor_pointer()
@@ -4177,6 +4229,77 @@ export default class Chat extends View {
           .when(info.status === "working", (row) => row.child(div().flex_none().text_size(11).text_color(workingColor).frames(SPINNER, 90)))
           .child(div().flex_1().min_w(0).truncate().text_size(11.5).text_color(muted)
             .child(info.status === "working" ? info.statusLabel : `${info.promptCount} ${info.promptCount === 1 ? "prompt" : "prompts"} in session`)))));
+
+    let subCard = null;
+    if (subagents.length > 0) {
+      const maxSubH = Math.max(72, Math.min(156, this.viewH - 360));
+      const subEstH = subagents.length * 28;
+      const subContentH = this.hudSubCount === subagents.length && (this.hudSubH ?? 0) > 0 ? this.hudSubH : subEstH;
+      const subViewH = Math.min(maxSubH, subContentH);
+      const subMaxOff = Math.max(0, subContentH - subViewH);
+      const subOff = Math.max(0, Math.min(this.hudSubOff ?? 0, subMaxOff));
+      this.hudSubOff = subOff;
+      const subThumbH = subMaxOff > 0 ? Math.max(18, Math.round((subViewH * subViewH) / subContentH)) : 0;
+      const subThumbTop = subMaxOff > 0 ? Math.round((subOff / subMaxOff) * (subViewH - subThumbH)) : 0;
+      const livePanes = typeof panes === "function" ? panes() : [];
+      const openSub = (sub) => () => {
+        if (sub.source !== "terminal" || !sub.address) return;
+        const hasPane = livePanes.some((p) => p.terminal === sub.address);
+        run(hasPane ? "pane.focus" : "terminal.peek", { terminal: sub.address });
+      };
+
+      subCard = v_flex().id("hud-subagents").w_full().rounded(11)
+        .border_1().border_color(borderColor).bg(popoverBg).shadow_lg().overflow_hidden()
+        .on_scroll_wheel((_e, cx) => cx.stop_propagation())
+        .child(h_flex().w_full().px(12).py(8).items_center().justify_between().border_b(1).border_color(borderColor)
+          .child(div().text_size(11).font_semibold().text_color(dim).child("Sub-Agents"))
+          .child(div().text_size(11).font_semibold().text_color(activeSubCount > 0 ? workingColor : doneColor)
+            .child(activeSubCount > 0 ? `${activeSubCount} active · ${subagents.length}` : String(subagents.length))))
+        .child(div().id("hud-subagents-list").relative().w_full().h(subViewH + 10).overflow_hidden()
+          .on_scroll_wheel((e, cx) => {
+            const prev = this.hudSubOff ?? 0;
+            this.hudSubOff = hudClamp(prev, e.delta.y, subContentH, subViewH);
+            cx.stop_propagation();
+            if (this.hudSubOff !== prev) this.scheduleScrollNotify(cx);
+          })
+          .child(v_flex().id("hud-subagents-inner").absolute().left(0).right(0).top(-subOff).px(8).py(5).gap(2)
+            .on_size_change((size, cx) => {
+              if (this.hudSubCount !== subagents.length || Math.abs((this.hudSubH ?? 0) - size.height) > 0.5) {
+                this.hudSubCount = subagents.length;
+                this.hudSubH = size.height;
+                cx.notify();
+              }
+            })
+            .children(subagents.map((sub, idx) => {
+              const workingSub = sub.status === "working";
+              const blockedSub = sub.status === "blocked";
+              const doneSub = sub.status === "completed";
+              const failedSub = sub.status === "failed";
+              const icon = workingSub
+                ? div().w(13).flex_none().text_size(11).text_color(workingColor).frames(SPINNER, 90)
+                : blockedSub
+                  ? div().size(7).mx(3).flex_none().rounded_full().bg(blockedColor)
+                  : div().w(13).flex_none().text_size(11)
+                    .text_color(doneSub ? doneColor : failedSub ? blockedColor : dim)
+                    .child(doneSub ? "✓" : failedSub ? "✕" : "○");
+              const clickable = sub.source === "terminal" && Boolean(sub.address);
+              return h_flex().id(`hud-sub-${idx}`).w_full().min_w(0)
+                .pl(4 + Math.min(sub.depth ?? 0, 3) * 10).pr(6).py(4).gap(6).items_center().rounded(6)
+                .tooltip(sub.detail ? `${sub.name} · ${sub.detail}` : sub.name)
+                .when(clickable, (el) => el.cursor_pointer().hover((s) => s.bg(hoverBg)).on_click(openSub(sub)))
+                .child(icon)
+                .child(div().flex_1().min_w(0).truncate().text_size(11.5)
+                  .when(workingSub || blockedSub, (el) => el.font_medium())
+                  .text_color(workingSub || blockedSub ? fg : doneSub ? muted : dim)
+                  .child(sub.name))
+                .when(Boolean(sub.detail), (el) => el.child(div().max_w(68).flex_none().truncate().text_size(10.5).text_color(dim).child(sub.detail)));
+            })))
+          .when(subMaxOff > 0, (el) => el.child(div().absolute().right(2).top(subThumbTop + 4).w(3).h(subThumbH).rounded(2).bg(taskThumbColor))));
+    }
+
+    return v_flex().id("hud-stack").absolute().top(12).right(16).w(252).gap(8)
+      .child(mainCard)
+      .when(Boolean(subCard), (el) => el.child(subCard));
   }
 
   body(t) {
@@ -4204,7 +4327,7 @@ export default class Chat extends View {
     }
     const rendered = withPending(shown, this.pending);
     const lastRendered = rendered.at(-1);
-    const streamMt = !lastRendered ? 0 : ["assistant", "tools", "thinking"].includes(lastRendered.kind) ? 8 : 18;
+    const streamMt = !lastRendered ? 0 : ["assistant", "tools", "thinking", "thought_group"].includes(lastRendered.kind) ? 8 : 18;
     const runMt = streamText ? 8 : streamMt;
     const hasOutline = typeof promptItems === "function" && typeof promptOffsets === "function"
       && typeof jumpOffset === "function" && typeof activePromptKey === "function";

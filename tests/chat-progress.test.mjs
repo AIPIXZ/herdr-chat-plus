@@ -10,7 +10,9 @@ import {
   parseQuotaFromScreen,
   formatResetCountdown,
   quotaSummary,
+  extractSubagents,
 } from "../mods/chat/progress.js";
+import { foldThoughtProcess } from "../mods/chat/display.js";
 import { toolDetails } from "../mods/chat/activity.js";
 
 test("extractTasks supports Claude TodoWrite, Codex update_plan, Agy update_steps, and TaskCreate/TaskUpdate", () => {
@@ -159,6 +161,7 @@ test("Chat top-right HUD card renders project details, task steps, and toggles c
   }
 
   let sidebarIsOpen = false;
+  let liveTerminals = [];
   const runCalls = [];
   const Chat = runInNewContext(source + "\nChat", {
     View: class {},
@@ -167,6 +170,8 @@ test("Chat top-right HUD card renders project details, task steps, and toggles c
     v_flex: element,
     h_flex: element,
     spaces: () => [{ name: "herdr-chat-plus", branch: "main", active: true, tabs: [{ id: "tab1" }] }],
+    terminals: () => liveTerminals,
+    panes: () => [],
     home: () => "/Users/steve",
     qualifyAddress: (id) => id,
     machineOf: () => null,
@@ -181,6 +186,7 @@ test("Chat top-right HUD card renders project details, task steps, and toggles c
     projectSummary,
     parseQuotaFromScreen,
     quotaSummary,
+    extractSubagents,
   });
 
   const view = Object.assign(Object.create(Chat.prototype), {
@@ -244,7 +250,7 @@ test("Chat top-right HUD card renders project details, task steps, and toggles c
   elements.get("hud-changes").click({}, cx);
   assert.deepEqual(JSON.parse(JSON.stringify(runCalls.at(-1))), ["layout.hide", { id: "panel" }]);
 
-  // Closing Diff sidebar restores expanded HUD automatically
+  // Closing Diff sidebar restores expanded HUD automatically; no sub-agents -> sub card stays hidden
   sidebarIsOpen = false;
   elements.clear();
   view.body({});
@@ -253,6 +259,72 @@ test("Chat top-right HUD card renders project details, task steps, and toggles c
   assert.ok(elements.has("hud-quota-5h"));
   assert.ok(elements.has("hud-quota-7d"));
   assert.ok(elements.has("hud-quota-refresh"));
+  assert.ok(!elements.has("hud-subagents"), "sub-agent card must stay hidden when there are no sub-agents");
+
+  // When a live sub-agent terminal spawns, the sub-agent card appears below hud-card and peeks on click
+  view.terminalId = "t1";
+  liveTerminals = [
+    { address: "t1", state: "live", status: "working" },
+    { address: "t2", parent: "t1", state: "live", status: "working", title: "Codebase Researcher", program: { name: "claude" } },
+  ];
+  elements.clear();
+  view.body({});
+  assert.ok(elements.has("hud-subagents"), "sub-agent card should appear when sub-agents exist");
+  assert.ok(elements.has("hud-sub-0"));
+  elements.get("hud-sub-0").click({}, cx);
+  assert.deepEqual(JSON.parse(JSON.stringify(runCalls.at(-1))), ["terminal.peek", { terminal: "t2" }]);
+});
+
+test("foldThoughtProcess collapses intermediate thinking/tools/commentary and preserves final reply and cards", () => {
+  const entries = [
+    { kind: "user", key: "u1", text: "Fix bug" },
+    { kind: "thinking", key: "th1", text: "Checking files" },
+    { kind: "tools", key: "tl1", items: [{ name: "Read" }, { name: "Grep" }] },
+    { kind: "assistant", key: "a1-mid", text: "Let me edit the file now." },
+    { kind: "thinking", key: "th2", text: "Applying fix" },
+    { kind: "tools", key: "tl2", items: [{ name: "Bash" }] },
+    { kind: "assistant", key: "a1-final", text: "Done! Fixed the bug." },
+    { kind: "changes", key: "ch1", files: [{ path: "/repo/a.js" }] },
+    { kind: "user", key: "u2", text: "Thanks" },
+    { kind: "assistant", key: "a2", text: "You are welcome!" },
+  ];
+  const folded = foldThoughtProcess(entries);
+  assert.deepEqual(
+    folded.map((e) => e.kind),
+    ["user", "thought_group", "assistant", "changes", "user", "assistant"],
+  );
+  const group = folded[1];
+  assert.equal(group.thoughtCount, 2);
+  assert.equal(group.toolCount, 3);
+  assert.equal(group.noteCount, 1);
+  assert.equal(group.hasReply, true);
+  assert.equal(folded[2].key, "a1-final");
+});
+
+test("extractSubagents collects live terminal trees and latest-turn tool sub-agents only", () => {
+  const subagents = extractSubagents({
+    termAddress: "t1",
+    allTerminals: [
+      { address: "t1", state: "live", status: "working" },
+      { address: "t2", parent: "t1", state: "live", status: "working", title: "Worker A" },
+      { address: "t3", parent: "t2", state: "live", status: "done", title: "Helper B" },
+      { address: "t4", parent: "t1", state: "exited", status: "idle", title: "Old Dead" },
+    ],
+    entries: [
+      { kind: "user", key: "u1", text: "Turn 1" },
+      { kind: "tools", key: "tl1", items: [{ id: "old", name: "invoke_subagent", input: { Role: "Old Researcher" }, result: "done" }] },
+      { kind: "user", key: "u2", text: "Turn 2" },
+      { kind: "tools", key: "tl2", items: [{ id: "cur", name: "invoke_subagent", input: { Role: "UI Reviewer", TypeName: "research" }, result: null }] },
+    ],
+  });
+  assert.deepEqual(
+    subagents.map((s) => [s.name, s.status, s.depth, s.source]),
+    [
+      ["Worker A", "working", 0, "terminal"],
+      ["Helper B", "completed", 1, "terminal"],
+      ["UI Reviewer", "working", 0, "tool"],
+    ],
+  );
 });
 
 test("parseQuotaFromScreen, formatResetCountdown, and quotaSummary handle Agy/Codex/Claude 5h and 7d quotas", () => {

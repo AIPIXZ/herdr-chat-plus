@@ -7,8 +7,8 @@ export function rowMargin(entries, index) {
   const completed = entry?.kind === "notice" && entry?.event === "completed";
   if (completed) return 0;
   const tight = Boolean(previous) && (
-    (["assistant", "tools", "thinking"].includes(previous.kind)
-      && ["assistant", "tools", "thinking"].includes(entry?.kind))
+    (["assistant", "tools", "thinking", "thought_group"].includes(previous.kind)
+      && ["assistant", "tools", "thinking", "thought_group"].includes(entry?.kind))
     || entry?.kind === "changes"
   );
   return tight ? 8 : 18;

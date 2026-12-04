@@ -247,6 +247,70 @@ export function quotaSummary(snapshot, now = Date.now()) {
   };
 }
 
+function collectTerminalSubagents(allTerminals, rootAddress, depth = 0, seen = new Set()) {
+  if (!rootAddress || !Array.isArray(allTerminals)) return [];
+  const kids = allTerminals.filter((t) => t && t.parent === rootAddress && t.state === "live" && !seen.has(t.address));
+  const out = [];
+  for (const kid of kids) {
+    seen.add(kid.address);
+    const status = kid.status === "working" ? "working"
+      : kid.status === "blocked" || kid.status === "error" ? "blocked"
+      : kid.status === "done" ? "completed"
+      : "idle";
+    out.push({
+      id: `term:${kid.address}`,
+      source: "terminal",
+      address: kid.address,
+      name: kid.title || kid.program?.name || kid.address,
+      detail: kid.program?.name && kid.title && kid.title !== kid.program.name ? kid.program.name : kid.address,
+      status,
+      depth,
+    });
+    out.push(...collectTerminalSubagents(allTerminals, kid.address, depth + 1, seen));
+  }
+  return out;
+}
+
+export function extractSubagents({ termAddress = null, allTerminals = [], entries = [] } = {}) {
+  const result = collectTerminalSubagents(allTerminals, termAddress, 0, new Set(termAddress ? [termAddress] : []));
+
+  // Also include sub-agent tool invocations (running anywhere, or belonging to the latest turn).
+  let lastUserIdx = -1;
+  for (let i = entries.length - 1; i >= 0; i--) {
+    if (entries[i]?.kind === "user" && !entries[i]?.command) { lastUserIdx = i; break; }
+  }
+  let callSeq = 0;
+  for (let i = 0; i < entries.length; i++) {
+    const entry = entries[i];
+    if (entry?.kind !== "tools" || !Array.isArray(entry.items)) continue;
+    const inLatestTurn = i > lastUserIdx;
+    for (const item of entry.items) {
+      const running = item?.result === null;
+      if (!running && !inLatestTurn) continue;
+      for (const action of flattenActions(item)) {
+        const name = String(action.name ?? "");
+        const input = action.input && typeof action.input === "object" ? action.input : {};
+        const isSwarmAdd = /(?:^|:)swarm$/.test(name) && input.action === "add";
+        const isSubagentTool = /(?:^|:)(invoke_subagent|spawn_agent|Agent|Task)$/.test(name) || isSwarmAdd;
+        if (!isSubagentTool) continue;
+        const role = input.Role ?? input.role ?? input.name ?? input.description ?? input.subagent_type ?? input.TypeName ?? "Sub-agent";
+        const detail = input.TypeName ?? input.subagent_type ?? input.model ?? (isSwarmAdd ? "swarm" : name.split(":").pop());
+        const status = running ? "working" : item?.error ? "failed" : "completed";
+        result.push({
+          id: `tool:${item?.id ?? `${entry.key}-${callSeq++}`}`,
+          source: "tool",
+          address: null,
+          name: String(role).trim() || "Sub-agent",
+          detail: detail && String(detail) !== String(role) ? String(detail) : "",
+          status,
+          depth: 0,
+        });
+      }
+    }
+  }
+  return result;
+}
+
 export function projectSummary({
   space = null,
   pane = null,

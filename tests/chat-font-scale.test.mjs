@@ -19,3 +19,17 @@ test('menus widen with the text only as far as the chat has room',()=>{
  assert.equal(at(2).menuWidth(300,200),300);
  assert.equal(at(2).menuWidth(300),300);
 });
+
+test('the message bar labels shrink before Send does',()=>{
+ const line=start=>source.split('\n').find(l=>l.includes(start));
+ assert.match(line('div().id("send")'),/\.flex_none\(\)\.size\(box\(28\)\)/);
+ for(const id of ['mode','model']){
+  const trigger=line(`.trigger(div().id("${id}")`);
+  assert.match(trigger,/\.max_w_full\(\)\.min_w\(0\)/);
+  assert.doesNotMatch(trigger,/flex_none/);
+ }
+ assert.match(source,/h_flex\(\)\.flex_1\(\)\.min_w\(0\)\.gap\(4\)\.items_center\(\)\.justify_end\(\)/);
+ for(const menu of ['modeMenu','modelMenu'])assert.match(line(`.child(this.${menu}(term, t))`),/\.child\(div\(\)\.min_w\(0\)/);
+ assert.match(source,/min_w\(0\)\.truncate\(\)\.child\(now\?\.label/);
+ assert.match(source,/Boolean\(effort\) && \(this\.width \|\| 0\) >= box\(300\)/);
+});

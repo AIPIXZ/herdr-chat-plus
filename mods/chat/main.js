@@ -3596,11 +3596,12 @@ export default class Chat extends View {
       .when(busy, (el) => el.child(div().px(10).py(6).text_size(fsz(11)).text_color(t.dim).child("Codex can switch once it stops working.")));
     return Popover.new("mode-menu").anchor("bottom_right").open(Boolean(this.showModes))
       .on_open_change((open, cx) => { this.showModes = open; if (open) this.readMode(cx); cx.notify(); })
-      .trigger(div().id("mode").flex_none().h(box(30)).px(10).flex().items_center().gap(5).rounded_full().cursor_pointer().text_size(fsz(12.5))
+      .trigger(div().id("mode").w_auto().max_w_full().min_w(0).h(box(30)).px(10).flex().items_center().gap(5).rounded_full().cursor_pointer().text_size(fsz(12.5))
         .when(Boolean(this.showModes), (el) => el.bg(t.hover))
         .text_color(risky ? t.blocked : this.showModes ? t.foreground : t.muted)
         .hover((s) => s.bg(t.hover).text_color(risky ? t.blocked : t.foreground))
-        .child(div().child(now?.label ?? "Permissions")).child(svg("mods/chat/icons/chevron-down.svg").size(12).flex_none().self_center().text_color(t.muted)))
+        .tooltip(now?.label ?? "Permissions")
+        .child(div().min_w(0).truncate().child(now?.label ?? "Permissions")).child(svg("mods/chat/icons/chevron-down.svg").size(12).flex_none().self_center().text_color(t.muted)))
       .content(menu);
   }
 
@@ -3610,9 +3611,10 @@ export default class Chat extends View {
     const { kind, cat, model, effort } = this.current();
     const name = [modelName(cat?.models, model), effort].filter(Boolean).join(" · ");
     if (!name) return div();
-    const label = h_flex().w_auto().flex_none().gap(5).items_center()
-      .child(div().max_w(Math.min(box(180), Math.max(180, (this.width || 0) * 0.35))).truncate().text_color(t.foreground).child(modelName(cat?.models, model)))
-      .when(Boolean(effort), el => el.child(div().w_auto().flex_none().text_color(t.dim).child(effort)))
+    const label = h_flex().w_auto().min_w(0).gap(5).items_center()
+      .child(div().min_w(0).max_w(Math.min(box(180), Math.max(180, (this.width || 0) * 0.35))).truncate().text_color(t.foreground).child(modelName(cat?.models, model)))
+      // Too narrow for both: the name matters more, the tooltip has the rest.
+      .when(Boolean(effort) && (this.width || 0) >= box(300), el => el.child(div().w_auto().flex_none().text_color(t.dim).child(effort)))
       .child(div().size(12).flex_none().flex().items_center().justify_center().text_color(t.muted)
         .child(this.switching ? div().frames(SPINNER, 90)
           : svg("mods/chat/icons/chevron-down.svg").size(12)));
@@ -3632,7 +3634,7 @@ export default class Chat extends View {
       .when(term?.status === "working", (el) => el.child(div().px(10).py(6).text_size(fsz(11)).text_color(t.dim).child("The agent is busy; a switch waits in its queue.")));
     return Popover.new("model-menu").anchor("bottom_right").open(Boolean(this.showModels))
       .on_open_change((open, cx) => { this.showModels = open; cx.notify(); })
-      .trigger(div().id("model").w_auto().flex_none().h(box(30)).px(10).flex().items_center().rounded_full().cursor_pointer().text_size(fsz(12.5))
+      .trigger(div().id("model").w_auto().max_w_full().min_w(0).h(box(30)).px(10).flex().items_center().rounded_full().cursor_pointer().text_size(fsz(12.5))
         .when(Boolean(this.showModels), (el) => el.bg(t.hover)).text_color(this.showModels ? t.foreground : t.muted)
         .hover((s) => s.bg(t.hover).text_color(t.foreground))
         .tooltip(this.switching ? "Applying model settings…" : name).child(label))
@@ -3984,9 +3986,11 @@ export default class Chat extends View {
         .child(div().flex_1().min_w(0).truncate().child(chosen?.desc ?? ""))))
       .child(h_flex().px(8).pb(8).gap(4).items_center()
         .child(icon("attach", svg("mods/chat/icons/attachment.svg").size(14), (_e, cx) => this.pickFiles(cx)).size(26).tooltip("Attach files"))
-        .child(div().flex_1())
-        .when(!this.dialog && Boolean(this.term), (el) => el.child(h_flex().flex_none().gap(4).items_center()
-          .on_click((_event, cx) => cx.stop_propagation()).child(this.modeMenu(term, t)).child(this.modelMenu(term, t))))
+        // In a narrow pane these labels give way, so Send always stays whole.
+        .child(h_flex().flex_1().min_w(0).gap(4).items_center().justify_end()
+          .when(!this.dialog && Boolean(this.term), (el) => el
+            .child(div().min_w(0).on_click((_event, cx) => cx.stop_propagation()).child(this.modeMenu(term, t)))
+            .child(div().min_w(0).on_click((_event, cx) => cx.stop_propagation()).child(this.modelMenu(term, t)))))
         .when(Boolean(ctxBadge), (el) => el.child(div().flex_none().on_click((_event, cx) => cx.stop_propagation()).child(ctxBadge)))
         .child(div().id("send").flex_none().size(box(28)).rounded_full().flex().items_center().justify_center().cursor_pointer()
           .text_size(fsz(stop ? 12 : 16)).font_semibold()
